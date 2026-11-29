@@ -3,7 +3,7 @@ import { Link } from '@tanstack/react-router'
 import { Button, TextField } from '@zixiao-labs/ui-kits-react'
 import { useEffect, useState, type FormEvent } from 'react'
 import logo from '../../assets/zixiao-logo-2.svg?url'
-import { oauthScopeLabels, type OAuthConsent } from '../oauth-app-info'
+import { oauthScopeLabels, type OAuthConsent, type OAuthScope } from '../oauth-app-info'
 import { requestJson, userMessage } from './request'
 
 const oauthErrors = {
@@ -15,6 +15,11 @@ const oauthErrors = {
 }
 
 const mcpConsentPath = '/api/mcp/oauth/consent'
+const approveLabels: Record<OAuthScope, string> = {
+  'docs:read': '允许读取文档',
+  'oauth:apps': '允许管理应用',
+  'docs:repositories': '允许管理发布权限',
+}
 
 export function LoginPage({ oauthError, mcp }: { oauthError?: string; mcp?: boolean }) {
   const [email, setEmail] = useState('')
@@ -92,7 +97,9 @@ export function LoginPage({ oauthError, mcp }: { oauthError?: string; mcp?: bool
                       </div>
                       <div>
                         <dt>请求权限</dt>
-                        <dd>{oauthScopeLabels[consent.scope]}</dd>
+                        {consent.scopes.map((scope) => (
+                          <dd key={scope}>{oauthScopeLabels[scope]}</dd>
+                        ))}
                       </div>
                       <div>
                         <dt>回调地址</dt>
@@ -108,11 +115,9 @@ export function LoginPage({ oauthError, mcp }: { oauthError?: string; mcp?: bool
                           核对回调地址，只批准你刚刚发起的连接。
                         </p>
                         <Button type="submit" name="decision" value="approve" variant="solid">
-                          {consent.scope === 'docs:read'
-                            ? '允许读取文档'
-                            : consent.scope === 'oauth:apps'
-                              ? '允许管理应用'
-                              : '允许管理发布权限'}
+                          {consent.scopes.length === 1
+                            ? approveLabels[consent.scopes[0]]
+                            : '批准授权'}
                         </Button>
                         <Button type="submit" name="decision" value="deny" variant="ghost">
                           拒绝

@@ -30,7 +30,7 @@ export async function api(request: Request, path: string) {
     if (path === mcpPath) return await mcp(request, origin)
     if (path.startsWith(`${mcpPath}/oauth/`)) return await mcpOAuth(request, path, origin)
     if (path.startsWith('/api/cli/')) return cliApi(request, path)
-    if (method === 'POST' || method === 'DELETE') checkOrigin(request, origin)
+    if (method === 'POST' || method === 'PATCH' || method === 'DELETE') checkOrigin(request, origin)
     if (path === oauthAppsPath || path.startsWith(`${oauthAppsPath}/`))
       return await oauthAppsApi(request, path)
     if (path.startsWith('/api/admin/')) return await adminApi(request, path)

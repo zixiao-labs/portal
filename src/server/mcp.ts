@@ -7,11 +7,13 @@ import { HttpError, json } from './http'
 import { mcpAccess, mcpChallenge, mcpPath } from './mcp-auth'
 import {
   appRegistration,
+  appScopeUpdate,
   clearOAuthTokens,
   clientIdFormat,
   listOAuthApps,
   registerOAuthApp,
   unregisterOAuthApp,
+  updateOAuthAppScopes,
 } from './oauth-apps'
 import { registerRepository, unregisterRepository } from './repositories'
 import { findDocument, searchDocuments, store, transaction, type User } from './store'
@@ -43,9 +45,9 @@ export async function mcp(request: Request, origin: string) {
       return { content: [{ type: 'text' as const, text: error.message }], isError: true }
     }
   }
-  const authorize = (scope: OAuthScope) => {
+  const authorize = (scope?: OAuthScope) => {
     const current = mcpAccess(token, resource)
-    if (!current || current.scope !== scope)
+    if (!current || (scope && !current.scopes.includes(scope)))
       throw new HttpError(403, 'MCP authorization is no longer valid for this operation.')
     return current.user
   }
@@ -70,7 +72,7 @@ export async function mcp(request: Request, origin: string) {
     },
     ({ query = '', collection, offset = 0 }) =>
       invoke(() => {
-        authorize(access.scope)
+        authorize()
         const results = searchDocuments(query, collection, offset)
         return {
           documents: results.slice(0, 20).map((doc) => ({
@@ -91,14 +93,14 @@ export async function mcp(request: Request, origin: string) {
     },
     ({ collection, slug }) =>
       invoke(() => {
-        authorize(access.scope)
+        authorize()
         const doc = findDocument(collection, slug)
         if (!doc) throw new HttpError(404, 'Public document not found.')
         return { ...doc, url: origin + articlePath(collection, slug) }
       }),
   )
 
-  if (access.scope === 'oauth:apps') {
+  if (access.scopes.includes('oauth:apps')) {
     const clientId = z
       .string()
       .regex(clientIdFormat)
@@ -126,6 +128,21 @@ export async function mcp(request: Request, origin: string) {
         },
       },
       (input) => write('oauth:apps', (user) => registerOAuthApp(user, input)),
+    )
+    server.registerTool(
+      'update_oauth_app_scopes',
+      {
+        description:
+          'Replace the allowed scopes of an OAuth application you own. Keeps the Client ID. A change invalidates all its tokens, codes and pending authorizations, including this MCP connection if affected.',
+        inputSchema: { clientId, ...appScopeUpdate.shape },
+        annotations: {
+          readOnlyHint: false,
+          destructiveHint: true,
+          idempotentHint: true,
+          openWorldHint: false,
+        },
+      },
+      (input) => write('oauth:apps', (user) => updateOAuthAppScopes(user, input.clientId, input)),
     )
     server.registerTool(
       'clear_oauth_app_tokens',
@@ -159,7 +176,7 @@ export async function mcp(request: Request, origin: string) {
     )
   }
 
-  if (access.scope === 'docs:repositories') {
+  if (access.scopes.includes('docs:repositories')) {
     const id = z
       .string()
       .regex(/^[1-9][0-9]{0,19}$/)

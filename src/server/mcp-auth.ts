@@ -14,7 +14,17 @@ import {
   readBody,
   setCookie,
 } from './http'
-import { availableApp, canAuthorizeApp, clientIdFormat, redirectUris } from './oauth-apps'
+import {
+  appAllowsScopes,
+  appScopes,
+  availableApp,
+  canAuthorizeApp,
+  clientIdFormat,
+  oauthScopeSet,
+  parseOAuthScopes,
+  redirectUris,
+  requiresWorkEmail,
+} from './oauth-apps'
 import { activeSession, session } from './session'
 import { store, transaction } from './store'
 
@@ -27,12 +37,11 @@ const now = () => Math.floor(Date.now() / 1000)
 const proofFormat = /^[A-Za-z0-9_-]{43}$/
 const verifierFormat = /^[A-Za-z0-9._~-]{43,128}$/
 const tokenFormat = /^zxm_[A-Za-z0-9_-]{43}$/
-// Rollback keeps SQLite and PORTAL_SECRET. The previous server treats every
-// recognized administrator credential as docs:repositories, so never reuse
-// its HMAC namespace, even for a new credential with that same scope.
+// Older versions do not bind the granted subset to the credential. Never let
+// them accept these codes/tokens, even when rollback keeps the DB and secret.
 const credentialHash = (kind: 'code' | 'token', value: string) =>
   createHmac('sha256', config().secret)
-    .update(`portal-oauth-v2-${kind}\0`)
+    .update(`portal-oauth-v3-${kind}\0`)
     .update(value)
     .digest('hex')
 
@@ -107,7 +116,7 @@ const invalidRequest = () => new OAuthError('invalid_request', 'Invalid OAuth re
 const invalidGrant = () => new OAuthError('invalid_grant', 'Invalid or expired authorization code.')
 
 // Also keep a pending consent from being approved under the old scope rules.
-const consentType = 'portal-oauth-v2-consent+jwt'
+const consentType = 'portal-oauth-v3-consent+jwt'
 function consentKey() {
   return createHmac('sha256', config().secret).update(consentType).digest()
 }
@@ -118,6 +127,8 @@ const pendingSchema = z.object({
   client_hash: z.string().regex(proofFormat),
   redirect_uri: z.string(),
   code_challenge: z.string().regex(proofFormat),
+  scopes: oauthScopeSet,
+  scope_revision: z.number().int().nonnegative(),
   state: z.string().optional(),
 })
 type Pending = z.infer<typeof pendingSchema>
@@ -157,12 +168,14 @@ async function authorize(request: Request, origin: string) {
   const reply = new URL(redirectUri)
   if (state !== undefined) reply.searchParams.set('state', state)
   const challenge = one(params, 'code_challenge') ?? ''
+  let scopes
   try {
     if (one(params, 'response_type') !== 'code')
       throw new OAuthError('unsupported_response_type', 'Use response_type=code.')
     const scope = one(params, 'scope')
-    if (scope !== undefined && scope !== app.scope)
-      throw new OAuthError('invalid_scope', `This application is registered for ${app.scope}.`)
+    scopes = scope === undefined ? appScopes(app) : parseOAuthScopes(scope)
+    if (!scopes || !appAllowsScopes(app, scopes))
+      throw new OAuthError('invalid_scope', `This application is registered for ${app.scopes}.`)
     resourceFor(params, origin)
     if (one(params, 'code_challenge_method') !== 'S256' || !proofFormat.test(challenge))
       throw new OAuthError('invalid_request', 'S256 PKCE is required.')
@@ -178,6 +191,8 @@ async function authorize(request: Request, origin: string) {
     client_hash: app.client_hash,
     redirect_uri: redirectUri,
     code_challenge: challenge,
+    scopes,
+    scope_revision: app.scope_revision,
     state,
   }
   const flow = await new SignJWT(pending)
@@ -220,12 +235,18 @@ async function consent(request: Request, origin: string) {
   const parsed = pendingSchema.safeParse(await readConsent(cookie(request, name), origin))
   if (!parsed.success) throw new HttpError(400, '授权请求已过期。请返回客户端重新连接。')
   const pending = parsed.data
-  const unavailable = () => new HttpError(403, '此 OAuth 应用已不可用。')
-  const app = availableApp(pending.client_hash)
-  if (!app) throw unavailable()
+  const scopes = pending.scopes
+  const pendingApp = () => {
+    const app = availableApp(pending.client_hash)
+    if (!app) throw new HttpError(403, '此 OAuth 应用已不可用。')
+    if (app.scope_revision !== pending.scope_revision)
+      throw new HttpError(409, '应用权限已更改。请返回客户端重新发起授权。')
+    return app
+  }
   const current = await session(request)
-  const emailRequired = app.scope !== 'docs:read'
-  if (current && !canAuthorizeApp(current.user, app))
+  const app = pendingApp()
+  const emailRequired = requiresWorkEmail(scopes)
+  if (current && !canAuthorizeApp(current.user, app, scopes))
     throw new HttpError(403, '当前账户不能授权此应用。')
   const consentId =
     current && (!emailRequired || current.byEmail)
@@ -234,7 +255,7 @@ async function consent(request: Request, origin: string) {
   if (request.method === 'GET') {
     return json({
       appName: app.name,
-      scope: app.scope,
+      scopes,
       redirectUri: pending.redirect_uri,
       ...(consentId
         ? { stage: 'approve', id: consentId }
@@ -250,10 +271,10 @@ async function consent(request: Request, origin: string) {
   const db = store()
   const code = decision === 'approve' ? opaque() : undefined
   transaction(db, () => {
-    const registered = availableApp(pending.client_hash)
-    if (!registered) throw unavailable()
+    const registered = pendingApp()
     const user = activeSession(current.tokenHash, String(current.user.id))
-    if (!user || !canAuthorizeApp(user, registered)) throw new HttpError(403, '授权会话已失效。')
+    if (!user || !canAuthorizeApp(user, registered, scopes))
+      throw new HttpError(403, '授权会话已失效。')
     const time = now()
     if (pending.exp <= time) throw new HttpError(400, '授权请求已过期。')
     db.prepare('DELETE FROM oauth_consumed_flows WHERE expires<=?').run(time)
@@ -264,8 +285,8 @@ async function consent(request: Request, origin: string) {
     if (!code) return
     db.prepare('DELETE FROM mcp_grants WHERE expires<=?').run(time)
     db.prepare(`INSERT INTO mcp_grants
-      (flow_id, credential_hash, session_hash, client_hash, resource, redirect_uri, code_challenge, expires)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      (flow_id, credential_hash, session_hash, client_hash, resource, redirect_uri, code_challenge, expires, scopes)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
       pending.jti,
       credentialHash('code', code),
       current.tokenHash,
@@ -274,6 +295,7 @@ async function consent(request: Request, origin: string) {
       pending.redirect_uri,
       pending.code_challenge,
       pending.exp,
+      scopes.join(' '),
     )
   })
   const redirect = new URL(pending.redirect_uri)
@@ -306,7 +328,7 @@ async function exchange(request: Request, origin: string) {
     const app = availableApp(hash(clientId))
     if (!app) throw invalidGrant()
     const grant = db
-      .prepare(`SELECT g.flow_id, s.expires AS session_expires, u.id, u.email, u.employee
+      .prepare(`SELECT g.flow_id, g.scopes, s.expires AS session_expires, u.id, u.email, u.employee
       FROM mcp_grants g JOIN sessions s ON s.hash=g.session_hash JOIN users u ON u.id=s.user_id
       WHERE g.credential_hash=? AND g.client_hash=? AND g.resource=? AND g.redirect_uri=?
         AND g.code_challenge=? AND g.expires>? AND s.expires>?
@@ -320,9 +342,17 @@ async function exchange(request: Request, origin: string) {
         time,
         time,
       ) as
-      | { flow_id: string; session_expires: number; id: number; email: string; employee: number }
+      | {
+          flow_id: string
+          scopes: string | null
+          session_expires: number
+          id: number
+          email: string
+          employee: number
+        }
       | undefined
-    if (!grant || !canAuthorizeApp(grant, app)) throw invalidGrant()
+    const scopes = grant?.scopes && parseOAuthScopes(grant.scopes)
+    if (!grant || !scopes || !canAuthorizeApp(grant, app, scopes)) throw invalidGrant()
     const token = `zxm_${opaque()}`
     const expires = Math.min(time + tokenAge, grant.session_expires)
     db.prepare(`UPDATE mcp_grants SET credential_hash=?, code_challenge=NULL, expires=?
@@ -331,7 +361,7 @@ async function exchange(request: Request, origin: string) {
       access_token: token,
       token_type: 'Bearer',
       expires_in: expires - time,
-      scope: app.scope,
+      scope: scopes.join(' '),
     })
   })
 }
@@ -354,16 +384,17 @@ export function mcpAccess(token: string, resource: string) {
   if (!tokenFormat.test(token)) return
   const time = now()
   const grant = store()
-    .prepare(`SELECT g.client_hash, u.id, u.email, u.employee
+    .prepare(`SELECT g.client_hash, g.scopes, u.id, u.email, u.employee
     FROM mcp_grants g JOIN sessions s ON s.hash=g.session_hash JOIN users u ON u.id=s.user_id
     WHERE g.credential_hash=? AND g.resource=? AND g.code_challenge IS NULL
       AND g.expires>? AND s.expires>?
       AND NOT EXISTS (SELECT 1 FROM suspended_users WHERE user_id=u.id)`)
     .get(credentialHash('token', token), resource, time, time) as
-    | { client_hash: string; id: number; email: string; employee: number }
+    | { client_hash: string; scopes: string | null; id: number; email: string; employee: number }
     | undefined
   const app = grant && availableApp(grant.client_hash)
-  if (grant && app && canAuthorizeApp(grant, app)) return { user: grant, scope: app.scope }
+  const scopes = grant?.scopes && parseOAuthScopes(grant.scopes)
+  if (grant && app && scopes && canAuthorizeApp(grant, app, scopes)) return { user: grant, scopes }
 }
 
 export async function mcpOAuth(request: Request, path: string, origin: string) {

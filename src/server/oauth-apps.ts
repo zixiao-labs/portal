@@ -19,6 +19,18 @@ export function canUseOAuthScope(user: Actor, scope: OAuthScope) {
   )
 }
 
+export const oauthScopeSet = z.array(z.enum(oauthScopes)).min(1).max(oauthScopes.length)
+const canonicalScopes = (scopes: OAuthScope[]) =>
+  oauthScopes.filter((scope) => scopes.includes(scope))
+
+export function parseOAuthScopes(value: string) {
+  const result = oauthScopeSet.safeParse([...new Set(value.split(' '))])
+  if (result.success) return canonicalScopes(result.data)
+}
+
+export const requiresWorkEmail = (scopes: OAuthScope[]) =>
+  scopes.some((scope) => scope !== 'docs:read')
+
 function requireEmployee(user: Actor | undefined): Actor {
   if (!user || !employee(user)) throw new HttpError(403, '仅员工账户可以管理 OAuth 应用。')
   return user
@@ -44,8 +56,10 @@ export const appRegistration = z.object({
     .max(80)
     .regex(/^[^\p{Cc}\p{Cf}]+$/u),
   redirectUris: z.array(z.string().max(512).refine(validRedirect)).min(1).max(5),
-  scope: z.enum(oauthScopes),
+  scopes: oauthScopeSet.optional(),
+  scope: z.enum(oauthScopes).optional(), // Legacy single-scope registration input.
 })
+export const appScopeUpdate = z.object({ scopes: oauthScopeSet })
 
 export type RegisteredApp = {
   client_id: string
@@ -53,32 +67,48 @@ export type RegisteredApp = {
   owner_id: number
   name: string
   redirect_uris: string
-  scope: OAuthScope
+  scopes: string
+  scope_revision: number
 }
 
 export function registeredApp(clientId: string) {
   if (!clientIdFormat.test(clientId)) return
-  return store().prepare('SELECT * FROM oauth_apps WHERE client_id=?').get(clientId) as
-    | RegisteredApp
-    | undefined
+  return store()
+    .prepare('SELECT * FROM oauth_app_registrations WHERE client_id=?')
+    .get(clientId) as RegisteredApp | undefined
 }
 
 export function redirectUris(app: RegisteredApp): string[] {
   return JSON.parse(app.redirect_uris) as string[]
 }
 
+export function appScopes(app: RegisteredApp): OAuthScope[] {
+  return app.scopes.split(' ') as OAuthScope[]
+}
+
+function canUseScopes(user: Actor, scopes: OAuthScope[]) {
+  return scopes.every((scope) => canUseOAuthScope(user, scope))
+}
+
 export function availableApp(clientHash: string) {
   const app = store()
-    .prepare(`SELECT a.*, u.id, u.email, u.employee FROM oauth_apps a
+    .prepare(`SELECT a.*, u.id, u.email, u.employee FROM oauth_app_registrations a
     JOIN users u ON u.id=a.owner_id WHERE a.client_hash=?
       AND NOT EXISTS (SELECT 1 FROM suspended_users WHERE user_id=u.id)`)
     .get(clientHash) as (RegisteredApp & Actor) | undefined
-  if (app && employee(app) && canUseOAuthScope(app, app.scope)) return app
+  if (app && employee(app) && canUseScopes(app, appScopes(app))) return app
 }
 
-export function canAuthorizeApp(user: Actor, app: RegisteredApp) {
+export function appAllowsScopes(app: RegisteredApp, scopes: OAuthScope[]) {
+  const allowed = appScopes(app)
+  return scopes.every((scope) => allowed.includes(scope))
+}
+
+export function canAuthorizeApp(user: Actor, app: RegisteredApp, scopes: OAuthScope[]) {
   return (
-    canUseOAuthScope(user, app.scope) && (app.scope === 'docs:read' || user.id === app.owner_id)
+    appAllowsScopes(app, scopes) &&
+    canUseScopes(user, scopes) &&
+    (!requiresWorkEmail(scopes) || user.id === app.owner_id)
   )
 }
 
@@ -87,7 +117,7 @@ function describeApp(app: RegisteredApp, activeTokens = 0): OAuthApp {
     clientId: app.client_id,
     name: app.name,
     redirectUris: redirectUris(app),
-    scope: app.scope,
+    scopes: appScopes(app),
     activeTokens,
   }
 }
@@ -96,23 +126,28 @@ function describeApp(app: RegisteredApp, activeTokens = 0): OAuthApp {
 export function registerOAuthApp(actor: Actor, input: unknown) {
   requireEmployee(actor)
   const parsed = appRegistration.safeParse(input)
-  if (!parsed.success)
+  const legacy = parsed.data?.scope
+  const requested = parsed.data?.scopes ?? (legacy ? [legacy] : undefined)
+  if (!parsed.success || !requested || (legacy && parsed.data.scopes))
     throw new HttpError(
       400,
       '请填写有效的应用名称、权限和回调地址（1 至 5 个 HTTPS 或本地回环地址）。',
     )
-  const { name, redirectUris: uris, scope } = parsed.data
-  if (!canUseOAuthScope(actor, scope)) throw new HttpError(403, '当前账户不能注册此权限。')
+  const { name, redirectUris: uris } = parsed.data
+  const scopes = canonicalScopes(requested)
+  if (!canUseScopes(actor, scopes)) throw new HttpError(403, '当前账户不能注册其中的某项权限。')
   const db = store()
   if (
     Number(
-      db.prepare('SELECT count(*) AS total FROM oauth_apps WHERE owner_id=?').get(actor.id)?.total,
+      db
+        .prepare('SELECT count(*) AS total FROM oauth_app_registrations WHERE owner_id=?')
+        .get(actor.id)?.total,
     ) >= 20
   )
     throw new HttpError(409, '已达到 20 个 OAuth 应用的上限，请先取消不再使用的注册。')
   const clientId = `zxa_${opaque()}`
   const app = db
-    .prepare(`INSERT INTO oauth_apps (client_id, client_hash, owner_id, name, redirect_uris, scope)
+    .prepare(`INSERT INTO oauth_app_registrations (client_id, client_hash, owner_id, name, redirect_uris, scopes)
     VALUES (?, ?, ?, ?, ?, ?) RETURNING *`)
     .get(
       clientId,
@@ -120,7 +155,7 @@ export function registerOAuthApp(actor: Actor, input: unknown) {
       actor.id,
       name,
       JSON.stringify([...new Set(uris)]),
-      scope,
+      scopes.join(' '),
     ) as RegisteredApp
   return describeApp(app)
 }
@@ -132,16 +167,34 @@ export function listOAuthApps(actor: Actor) {
     .prepare(`SELECT a.*, (
     SELECT count(*) FROM mcp_grants g JOIN sessions s ON s.hash=g.session_hash
     WHERE g.client_hash=a.client_hash AND g.credential_hash IS NOT NULL
-      AND g.code_challenge IS NULL AND g.expires>? AND s.expires>?
+      AND g.scopes IS NOT NULL AND g.code_challenge IS NULL AND g.expires>? AND s.expires>?
       AND NOT EXISTS (SELECT 1 FROM suspended_users WHERE user_id=s.user_id)
-  ) AS active_tokens FROM oauth_apps a WHERE a.owner_id=? ORDER BY a.rowid DESC`)
+  ) AS active_tokens FROM oauth_app_registrations a WHERE a.owner_id=? ORDER BY a.rowid DESC`)
     .all(time, time, actor.id) as (RegisteredApp & { active_tokens: number })[]
   return {
     apps: apps.map((app) =>
-      describeApp(app, canUseOAuthScope(actor, app.scope) ? app.active_tokens : 0),
+      describeApp(app, canUseScopes(actor, appScopes(app)) ? app.active_tokens : 0),
     ),
     allowedScopes: oauthScopes.filter((scope) => canUseOAuthScope(actor, scope)),
   }
+}
+
+export function updateOAuthAppScopes(actor: Actor, clientId: string, input: unknown) {
+  const app = ownedApp(actor, clientId)
+  const parsed = appScopeUpdate.safeParse(input)
+  if (!parsed.success) throw new HttpError(400, '请选择至少一项有效权限。')
+  const scopes = canonicalScopes(parsed.data.scopes)
+  if (!canUseScopes(actor, scopes)) throw new HttpError(403, '当前账户不能设置其中的某项权限。')
+  const scopeText = scopes.join(' ')
+  const changed = scopeText !== app.scopes
+  if (changed) {
+    const db = store()
+    db.prepare(
+      'UPDATE oauth_app_registrations SET scopes=?, scope_revision=scope_revision+1 WHERE client_id=?',
+    ).run(scopeText, app.client_id)
+    db.prepare('DELETE FROM mcp_grants WHERE client_hash=?').run(app.client_hash)
+  }
+  return { clientId, scopes, changed }
 }
 
 export function clearOAuthTokens(actor: Actor, clientId: string) {
@@ -157,7 +210,7 @@ export function unregisterOAuthApp(actor: Actor, clientId: string) {
   const app = ownedApp(actor, clientId)
   const db = store()
   db.prepare('DELETE FROM mcp_grants WHERE client_hash=?').run(app.client_hash)
-  db.prepare('DELETE FROM oauth_apps WHERE client_id=?').run(app.client_id)
+  db.prepare('DELETE FROM oauth_app_registrations WHERE client_id=?').run(app.client_id)
   return { clientId, removed: true }
 }
 
@@ -185,6 +238,10 @@ export async function oauthAppsApi(request: Request, path: string) {
     return write((user) => registerOAuthApp(user, input), 201)
   }
   const [clientId, suffix, ...rest] = path.slice(oauthAppsPath.length + 1).split('/')
+  if (request.method === 'PATCH' && clientIdFormat.test(clientId) && suffix === undefined) {
+    const input = await readJson(request, 4096)
+    return write((user) => updateOAuthAppScopes(user, clientId, input))
+  }
   if (request.method === 'DELETE' && clientIdFormat.test(clientId) && !rest.length) {
     if (suffix === 'tokens') return write((user) => clearOAuthTokens(user, clientId))
     if (suffix === undefined) return write((user) => unregisterOAuthApp(user, clientId))

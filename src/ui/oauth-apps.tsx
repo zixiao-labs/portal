@@ -1,6 +1,6 @@
 import { ArrowLeft } from '@gravity-ui/icons'
 import { Link } from '@tanstack/react-router'
-import { Button, TextField } from '@zixiao-labs/ui-kits-react'
+import { Button, Checkbox, CheckboxGroup, TextField } from '@zixiao-labs/ui-kits-react'
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react'
 import {
   oauthAppsPath,
@@ -10,6 +10,126 @@ import {
   type OAuthScope,
 } from '../oauth-app-info'
 import { requestJson, RequestError, userMessage } from './request'
+
+function ScopeChoices({
+  allowedScopes,
+  value,
+  onChange,
+  disabled,
+}: {
+  allowedScopes: OAuthScope[]
+  value: OAuthScope[]
+  onChange: (scopes: OAuthScope[]) => void
+  disabled: boolean
+}) {
+  return (
+    <CheckboxGroup
+      className="oauth-scope"
+      label="权限"
+      description="至少选择一项权限。"
+      value={value}
+      onChange={(selected) => onChange(allowedScopes.filter((scope) => selected.includes(scope)))}
+      isDisabled={disabled}
+    >
+      {allowedScopes.map((scope) => (
+        <Checkbox key={scope} value={scope}>
+          {oauthScopeLabels[scope]}
+        </Checkbox>
+      ))}
+    </CheckboxGroup>
+  )
+}
+
+type ScopeUpdate = Pick<OAuthApp, 'clientId' | 'scopes'> & { changed: boolean }
+
+function ScopeEditor({
+  app,
+  allowedScopes,
+  onSave,
+  onClose,
+}: {
+  app: OAuthApp
+  allowedScopes: OAuthScope[]
+  onSave: (result: ScopeUpdate) => void
+  onClose: () => void
+}) {
+  const dialog = useRef<HTMLDialogElement>(null)
+  const [scopes, setScopes] = useState(() =>
+    app.scopes.filter((scope) => allowedScopes.includes(scope)),
+  )
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const changed =
+    scopes.length !== app.scopes.length || scopes.some((scope) => !app.scopes.includes(scope))
+
+  useLayoutEffect(() => {
+    dialog.current?.showModal()
+  }, [])
+
+  async function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (busy || !changed || scopes.length === 0) return
+    setBusy(true)
+    setError('')
+    try {
+      const result = await requestJson<ScopeUpdate>(`${oauthAppsPath}/${app.clientId}`, 'PATCH', {
+        scopes,
+      })
+      dialog.current?.close()
+      onSave(result)
+    } catch (err) {
+      if (err instanceof RequestError && err.status === 401) window.location.replace('/login')
+      else setError(userMessage(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <dialog
+      ref={dialog}
+      className="sheet oauth-dialog"
+      aria-labelledby="oauth-edit-title"
+      aria-describedby="oauth-edit-description"
+      onClose={onClose}
+      onCancel={(event) => {
+        if (busy) event.preventDefault()
+      }}
+    >
+      <h2 id="oauth-edit-title">修改应用权限</h2>
+      <p className="oauth-confirm-copy" id="oauth-edit-description">
+        <bdi>{app.name}</bdi> 的 Client ID 保持不变。修改后，现有
+        Token、授权码和待批准的授权请求将失效，客户端需要重新授权。
+      </p>
+      <form className="form-stack" onSubmit={save}>
+        <ScopeChoices
+          allowedScopes={allowedScopes}
+          value={scopes}
+          onChange={setScopes}
+          disabled={busy}
+        />
+        {error && (
+          <p className="error oauth-feedback" role="alert">
+            {error}
+          </p>
+        )}
+        <div className="oauth-actions">
+          <Button
+            variant="outline"
+            disabled={busy}
+            onClick={() => dialog.current?.close()}
+            autoFocus
+          >
+            返回
+          </Button>
+          <Button type="submit" variant="solid" disabled={busy || !changed || scopes.length === 0}>
+            {busy ? '正在保存…' : '保存权限'}
+          </Button>
+        </div>
+      </form>
+    </dialog>
+  )
+}
 
 export function OAuthAppsPage() {
   const [data, setData] = useState<OAuthApps>()
@@ -21,7 +141,8 @@ export function OAuthAppsPage() {
   const [showForm, setShowForm] = useState(false)
   const [name, setName] = useState('')
   const [redirectUri, setRedirectUri] = useState('')
-  const [scope, setScope] = useState<OAuthScope>('docs:read')
+  const [scopes, setScopes] = useState<OAuthScope[]>(['docs:read'])
+  const [editing, setEditing] = useState<OAuthApp>()
   const [confirmation, setConfirmation] = useState<{ app: OAuthApp; remove: boolean }>()
   const registerButton = useRef<HTMLButtonElement>(null)
   const dialog = useRef<HTMLDialogElement>(null)
@@ -59,16 +180,17 @@ export function OAuthAppsPage() {
 
   async function register(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
+    if (scopes.length === 0) return
     await act(async () => {
       const app = await requestJson<OAuthApp>(oauthAppsPath, 'POST', {
         name,
         redirectUris: [redirectUri.trim()],
-        scope,
+        scopes,
       })
       setData((current) => current && { ...current, apps: [app, ...current.apps] })
       setName('')
       setRedirectUri('')
-      setScope('docs:read')
+      setScopes(['docs:read'])
       setShowForm(false)
       registerButton.current?.focus()
       setStatus(`已注册 ${app.name}。请将 Client ID 填入客户端，再发起授权。`)
@@ -157,20 +279,13 @@ export function OAuthAppsPage() {
                 description="填写客户端提供的完整 HTTPS 或本地回环地址"
                 inputProps={{ maxLength: 512, autoCapitalize: 'none', spellCheck: false }}
               />
-              <label className="oauth-scope">
-                权限
-                <select
-                  value={scope}
-                  onChange={(event) => setScope(event.target.value as OAuthScope)}
-                >
-                  {data.allowedScopes.map((id) => (
-                    <option key={id} value={id}>
-                      {oauthScopeLabels[id]}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <Button type="submit" variant="solid" disabled={busy}>
+              <ScopeChoices
+                allowedScopes={data.allowedScopes}
+                value={scopes}
+                onChange={setScopes}
+                disabled={busy}
+              />
+              <Button type="submit" variant="solid" disabled={busy || scopes.length === 0}>
                 {busy ? '正在注册…' : '确认注册'}
               </Button>
             </form>
@@ -207,7 +322,9 @@ export function OAuthAppsPage() {
                   <dl>
                     <div>
                       <dt>权限</dt>
-                      <dd>{oauthScopeLabels[app.scope]}</dd>
+                      {app.scopes.map((scope) => (
+                        <dd key={scope}>{oauthScopeLabels[scope]}</dd>
+                      ))}
                     </div>
                     <div>
                       <dt>Client ID</dt>
@@ -227,6 +344,18 @@ export function OAuthAppsPage() {
                   <div className="oauth-actions">
                     <Button
                       variant="outline"
+                      aria-haspopup="dialog"
+                      disabled={busy}
+                      onClick={() => {
+                        setError('')
+                        setStatus('')
+                        setEditing(app)
+                      }}
+                    >
+                      修改权限
+                    </Button>
+                    <Button
+                      variant="outline"
                       disabled={busy}
                       onClick={() => setConfirmation({ app, remove: false })}
                     >
@@ -243,6 +372,27 @@ export function OAuthAppsPage() {
                 </li>
               ))}
             </ul>
+          )}
+          {editing && (
+            <ScopeEditor
+              app={editing}
+              allowedScopes={data.allowedScopes}
+              onClose={() => setEditing(undefined)}
+              onSave={({ clientId, scopes, changed }) => {
+                setData(
+                  (current) =>
+                    current && {
+                      ...current,
+                      apps: current.apps.map((app) =>
+                        app.clientId === clientId
+                          ? { ...app, scopes, activeTokens: changed ? 0 : app.activeTokens }
+                          : app,
+                      ),
+                    },
+                )
+                setStatus(changed ? '已保存权限。客户端需要重新授权。' : '应用权限未更改。')
+              }}
+            />
           )}
           <dialog
             ref={dialog}

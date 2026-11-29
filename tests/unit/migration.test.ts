@@ -53,7 +53,9 @@ test('opening a pre-JWT database adds OAuth flow storage without replacing exist
       expect(db.prepare('SELECT count(*) AS count FROM suspended_users').get()?.count).toBe(0)
       expect(db.prepare('SELECT count(*) AS count FROM publish_repositories').get()?.count).toBe(0)
       expect(db.prepare('SELECT count(*) AS count FROM mcp_grants').get()?.count).toBe(0)
-      expect(db.prepare('SELECT count(*) AS count FROM oauth_apps').get()?.count).toBe(0)
+      expect(db.prepare('SELECT count(*) AS count FROM oauth_app_registrations').get()?.count).toBe(
+        0,
+      )
       expect(db.prepare('SELECT count(*) AS count FROM oauth_consumed_flows').get()?.count).toBe(0)
     }
     // Startup is idempotent. Rollback also still has the old table and data.
@@ -73,6 +75,76 @@ test('opening a pre-JWT database adds OAuth flow storage without replacing exist
     expect(db.prepare('SELECT jwt_id FROM publish_runs').get()?.jwt_id).toBe('old-jwt-id')
     expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
     expect(db.prepare('PRAGMA integrity_check').get()).toEqual({ integrity_check: 'ok' })
+  } finally {
+    await rm(dir, { force: true, recursive: true })
+  }
+})
+
+test('migration preserves existing OAuth registrations but discards grants without bound scopes', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'portal-oauth-migration-'))
+  const path = join(dir, 'portal.sqlite')
+  try {
+    {
+      using db = new DatabaseSync(path)
+      db.exec(`
+        CREATE TABLE users (
+          id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE,
+          employee INTEGER NOT NULL CHECK(employee IN(0,1)), github_id TEXT UNIQUE
+        );
+        CREATE TABLE sessions (
+          hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          expires INTEGER NOT NULL
+        );
+        CREATE TABLE oauth_apps (
+          client_id TEXT PRIMARY KEY, client_hash TEXT NOT NULL UNIQUE,
+          owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          name TEXT NOT NULL, redirect_uris TEXT NOT NULL,
+          scope TEXT NOT NULL CHECK(scope IN ('docs:read', 'oauth:apps', 'docs:repositories'))
+        );
+        CREATE INDEX oauth_apps_owner ON oauth_apps(owner_id);
+        CREATE TABLE mcp_grants (
+          flow_id TEXT NOT NULL PRIMARY KEY, credential_hash TEXT UNIQUE,
+          session_hash TEXT NOT NULL REFERENCES sessions(hash) ON DELETE CASCADE,
+          client_hash TEXT NOT NULL, resource TEXT NOT NULL, redirect_uri TEXT NOT NULL,
+          code_challenge TEXT, expires INTEGER NOT NULL
+        );
+        INSERT INTO users VALUES (17, 'owner@zixiaolabs.com', 1, NULL);
+        INSERT INTO sessions VALUES ('session-hash', 17, 9999999999);
+        INSERT INTO oauth_apps VALUES (
+          'original-id', 'client-hash', 17, 'My App', '["https://example.org/callback"]', 'oauth:apps'
+        );
+        INSERT INTO mcp_grants VALUES (
+          'flow-id', 'token-hash', 'session-hash', 'client-hash', 'https://example.com/api/mcp',
+          'https://example.org/callback', NULL, 9999999999
+        );
+      `)
+    }
+    {
+      using db = openStore(path)
+      expect(db.prepare('SELECT * FROM oauth_app_registrations').get()).toEqual({
+        client_id: 'original-id',
+        client_hash: 'client-hash',
+        owner_id: 17,
+        name: 'My App',
+        redirect_uris: '["https://example.org/callback"]',
+        scopes: 'oauth:apps',
+        scope_revision: 0,
+      })
+      expect(db.prepare('SELECT * FROM mcp_grants').all()).toEqual([])
+      expect(db.prepare('SELECT hash FROM sessions').get()?.hash).toBe('session-hash')
+      expect(
+        db.prepare("SELECT 1 FROM sqlite_schema WHERE name='oauth_apps'").get(),
+      ).toBeUndefined()
+      db.prepare('UPDATE oauth_app_registrations SET scopes=?, scope_revision=1').run(
+        'docs:read oauth:apps',
+      )
+    }
+    using db = openStore(path)
+    expect(db.prepare('SELECT scopes, scope_revision FROM oauth_app_registrations').get()).toEqual({
+      scopes: 'docs:read oauth:apps',
+      scope_revision: 1,
+    })
+    expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
   } finally {
     await rm(dir, { force: true, recursive: true })
   }
