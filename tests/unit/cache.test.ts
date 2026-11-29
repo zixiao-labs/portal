@@ -1,8 +1,9 @@
 import { expect, test, vi } from '@lightning-js/lightning'
 import { createClient } from '@redis/client'
+import { randomUUID } from 'node:crypto'
 import { createServer } from 'node:net'
 import { setTimeout as delay } from 'node:timers/promises'
-import { closeDocumentCache } from '../../src/server/cache'
+import { cachedDocument, closeDocumentCache } from '../../src/server/cache'
 import { renderArticle, replaceCollection } from '../../src/server/publish'
 import { findCollection, findDocument, listDocuments } from '../../src/server/store'
 import { testDatabase } from '../database'
@@ -83,3 +84,37 @@ test('documents remain available when Redis is unreachable', async () => {
     vi.unstubAllEnvs()
   }
 })
+
+test(
+  'public documents still use Redis after the connection has been idle',
+  { timeout: 10_000 },
+  async () => {
+    const url = process.env.TEST_REDIS_URL
+    if (!url) throw new Error('Set TEST_REDIS_URL to a disposable Redis server.')
+    const redis = createClient({ url })
+    redis.on('error', () => {})
+    await redis.connect()
+    vi.stubEnv('REDIS_URL', url)
+    const version = randomUUID()
+    const key = `portal:docs:v1:${version}:catalog`
+    const load = vi.fn(async () => ['public document'])
+    try {
+      for (let i = 0; i < 30 && !(await redis.exists(key)); i++) {
+        await cachedDocument(version, 'catalog', load)
+        await delay(20)
+      }
+      expect(await redis.exists(key)).toBe(1)
+      // The production client used to close this idle connection after 5 s
+      // without reconnecting, silently bypassing Redis from then on.
+      await delay(5_250)
+      load.mockClear()
+      expect(await cachedDocument(version, 'catalog', load)).toEqual(['public document'])
+      expect(load).not.toHaveBeenCalled()
+    } finally {
+      closeDocumentCache()
+      await redis.del(key)
+      redis.destroy()
+      vi.unstubAllEnvs()
+    }
+  },
+)

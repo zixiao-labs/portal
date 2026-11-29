@@ -3,7 +3,8 @@ import { createClient } from '@redis/client'
 const ttlSeconds = 300
 const deadlineMs = 100
 const maxPayloadBytes = 1024 * 1024
-let connection: ReturnType<typeof createClient<{}, {}, {}, 3, {}>> | undefined
+type CacheClient = ReturnType<typeof createClient<{}, {}, {}, 3, {}>>
+let connection: CacheClient | undefined
 
 function cache() {
   if (!process.env.REDIS_URL) return
@@ -14,7 +15,7 @@ function cache() {
         url: process.env.REDIS_URL,
         disableOfflineQueue: true,
         commandsQueueMaxLength: 128,
-        socket: { connectTimeout: 1000, socketTimeout: 5000 },
+        socket: { connectTimeout: 1000 },
       })
     } catch {
       return
@@ -29,18 +30,17 @@ function cache() {
   return connection.isReady ? connection : undefined
 }
 
-// AbortSignal only cancels commands not yet written to the socket. Also bound
-// how long the request waits for replies from an unresponsive Redis server.
-async function attempt<T>(operation: (signal: AbortSignal) => Promise<T>) {
-  const controller = new AbortController()
+// Bound the command itself not the idle socket. If an already sent command
+// stalls, discard the connection so it cannot accumulate unanswered commands.
+async function attempt<T>(client: CacheClient, operation: () => Promise<T>) {
   let timer: ReturnType<typeof setTimeout> | undefined
   try {
     return await Promise.race([
-      operation(controller.signal),
+      operation(),
       new Promise<undefined>((resolve) => {
         timer = setTimeout(() => {
-          controller.abort()
           resolve(undefined)
+          if (connection === client) closeDocumentCache()
         }, deadlineMs)
       }),
     ])
@@ -55,7 +55,7 @@ export async function cachedDocument<T>(version: string, key: string, load: () =
   const client = cache()
   if (!client) return load()
   const redisKey = `portal:docs:v1:${version}:${key}`
-  const raw = await attempt((signal) => client.withAbortSignal(signal).get(redisKey))
+  const raw = await attempt(client, () => client.get(redisKey))
   if (raw && Buffer.byteLength(raw) <= maxPayloadBytes) {
     try {
       return JSON.parse(raw) as T
@@ -67,16 +67,15 @@ export async function cachedDocument<T>(version: string, key: string, load: () =
   if (result !== undefined) {
     const payload = JSON.stringify(result)
     if (Buffer.byteLength(payload) <= maxPayloadBytes)
-      void attempt((signal) =>
-        client
-          .withAbortSignal(signal)
-          .set(redisKey, payload, { expiration: { type: 'EX', value: ttlSeconds } }),
+      void attempt(client, () =>
+        client.set(redisKey, payload, { expiration: { type: 'EX', value: ttlSeconds } }),
       )
   }
   return result
 }
 
 export function closeDocumentCache() {
-  if (connection?.isOpen) connection.destroy()
+  const client = connection
   connection = undefined
+  if (client?.isOpen) client.destroy()
 }
