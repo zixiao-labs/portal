@@ -75,23 +75,43 @@ export function openStore(path: string) {
       credential_hash TEXT UNIQUE,
       session_hash TEXT NOT NULL REFERENCES sessions(hash) ON DELETE CASCADE,
       client_hash TEXT NOT NULL, resource TEXT NOT NULL, redirect_uri TEXT NOT NULL,
-      code_challenge TEXT, expires INTEGER NOT NULL
+      code_challenge TEXT, expires INTEGER NOT NULL, scopes TEXT
     );
     CREATE INDEX IF NOT EXISTS mcp_grants_session ON mcp_grants(session_hash);
     CREATE INDEX IF NOT EXISTS mcp_grants_expiry ON mcp_grants(expires);
     CREATE INDEX IF NOT EXISTS mcp_grants_client ON mcp_grants(client_hash);
-    CREATE TABLE IF NOT EXISTS oauth_apps (
+    CREATE TABLE IF NOT EXISTS oauth_app_registrations (
       client_id TEXT PRIMARY KEY, client_hash TEXT NOT NULL UNIQUE,
       owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       name TEXT NOT NULL, redirect_uris TEXT NOT NULL,
-      scope TEXT NOT NULL CHECK(scope IN ('docs:read', 'oauth:apps', 'docs:repositories'))
+      scopes TEXT NOT NULL, scope_revision INTEGER NOT NULL DEFAULT 0
     );
-    CREATE INDEX IF NOT EXISTS oauth_apps_owner ON oauth_apps(owner_id);
+    CREATE INDEX IF NOT EXISTS oauth_app_registrations_owner ON oauth_app_registrations(owner_id);
     CREATE TABLE IF NOT EXISTS oauth_consumed_flows (
       id TEXT PRIMARY KEY, expires INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS oauth_consumed_flows_expiry ON oauth_consumed_flows(expires);
   `)
+  transaction(db, () => {
+    if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='oauth_apps'").get()) {
+      // The previous release can recreate its own table on rollback, but must
+      // not interpret a migrated registration using its single-scope rules.
+      db.exec(`
+        INSERT INTO oauth_app_registrations (client_id, client_hash, owner_id, name, redirect_uris, scopes)
+          SELECT client_id, client_hash, owner_id, name, redirect_uris, scope FROM oauth_apps ORDER BY rowid;
+        DROP TABLE oauth_apps;
+      `)
+    }
+    if (
+      !db
+        .prepare('PRAGMA table_info(mcp_grants)')
+        .all()
+        .some(({ name }) => name === 'scopes')
+    ) {
+      db.exec('ALTER TABLE mcp_grants ADD COLUMN scopes TEXT')
+    }
+    db.exec('DELETE FROM mcp_grants WHERE scopes IS NULL')
+  })
   return db
 }
 

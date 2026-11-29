@@ -4,7 +4,7 @@
 - `/account`：个人中心与 API 不索引。员工用工作邮箱登录后，可绑定自己的 GitHub 账号；之后可用同一个 GitHub 账号登录，门户中的工作邮箱和员工身份不会改变。不会按邮箱自动合并账户，也不会覆盖已有绑定。
 - `/admin`：管理后台。管理员可搜索、停用、恢复用户，结束其会话，以及授权或撤销多个组织仓库的文档发布权限。必须验证工作邮箱才能进入后台和签发有效期 30 分钟的 [CLI 用户管理凭据](docs/cli-user-management.md)；通过 GitHub 登录的管理员可从个人中心直接发起验证，无需退出登录。
 - `/docs`：公开 SSR 文档库。首次发布后，仓库拥有 `/docs/<repo>` 首页和 `/docs/<repo>/llms.txt` 索引，可作为 Context7 的公开文档来源。提交仅接受获授权仓库的 GitHub Actions 短期 OIDC 凭据，不接受浏览器会话、CLI Token 或 PAT。[Portal 文档源码](docs/overview.md)也通过同一工作流发布。
-- `/api/mcp`：与「个人中心 → OAuth 应用」共用第三方 OAuth。员工可以注册应用、清除 Token 或取消注册；任何已登录用户可用 `docs:read` 查询公开文档。仓库发布授权仍由工作邮箱验证的管理员管理。见 [OAuth 和 MCP 指南](docs/mcp.md)。
+- `/api/mcp`：与「个人中心 → OAuth 应用」共用第三方 OAuth。员工可为应用注册或修改多项权限，客户端可用一个 Token 访问获批的权限组合。任何已登录用户可授权 `docs:read`；仓库发布授权仍由工作邮箱验证的管理员管理。见 [OAuth 和 MCP 指南](docs/mcp.md)。
 - 页脚「外观」支持 UI Kit 的全部内置配色和组件风格，默认是 **紫霄配色 + 鹤坡 + 跟随系统**。可手动选择浅色或深色，浏览器会记住偏好。
 - **PWA**：通过 HTTPS 打开门户，在 Chrome 或 Edge 菜单中选择安装；在 iOS Safari 中通过「分享 → 添加到主屏幕」安装。应用以独立窗口打开 `/login`。断网时可查看重试提示；登录和文档仍需联网，Service Worker 不缓存门户页面或 API 响应。
 

@@ -12,7 +12,7 @@ export type OAuthApp = {
   clientId: string
   name: string
   redirectUris: string[]
-  scope: OAuthScope
+  scopes: OAuthScope[]
   activeTokens: number
 }
 
@@ -20,6 +20,6 @@ export type OAuthApps = { apps: OAuthApp[]; allowedScopes: OAuthScope[] }
 
 export type OAuthConsent = {
   appName: string
-  scope: OAuthScope
+  scopes: OAuthScope[]
   redirectUri: string
 } & ({ stage: 'approve'; id: string } | { stage: 'work-email' | 'sign-in' })

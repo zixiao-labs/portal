@@ -60,10 +60,17 @@ function cookieFrom(response: Response) {
   return response.headers.get('set-cookie')!.split(';')[0]
 }
 
-async function registerApp(cookie: string, appScope: OAuthScope = scope) {
+async function registerApp(cookie: string, appScopes: OAuthScope | OAuthScope[] = scope) {
   const registration = await request(
     oauthAppsPath,
-    jsonBody({ name: 'Handbook client', redirectUris: [callback], scope: appScope }, cookie),
+    jsonBody(
+      {
+        name: 'Handbook client',
+        redirectUris: [callback],
+        ...(Array.isArray(appScopes) ? { scopes: appScopes } : { scope: appScopes }),
+      },
+      cookie,
+    ),
   )
   expect(registration.status).toBe(201)
   return (await registration.json()) as OAuthApp
@@ -81,7 +88,6 @@ async function startFlow(overrides: Record<string, string> = {}, app?: OAuthApp)
       code_challenge_method: 'S256',
       code_challenge: hash(verifier),
       resource,
-      scope: app.scope,
       state: 'client-state',
       ...overrides,
     })}`,
@@ -107,8 +113,9 @@ async function approve(pending: Response, sessionCookie: string, decision = 'app
 
 test('a real MCP SDK client discovers OAuth and manages the same grants as the admin API', async () => {
   const cookie = await browserSession(adminEmail)
+  const scopes = ['docs:read', 'oauth:apps', scope] satisfies OAuthScope[]
   const registered = {
-    client_id: (await registerApp(cookie)).clientId,
+    client_id: (await registerApp(cookie, scopes)).clientId,
     issuer: origin,
   }
   let tokens: OAuthTokens | undefined
@@ -144,7 +151,7 @@ test('a real MCP SDK client discovers OAuth and manages the same grants as the a
   await transport.finishAuth(params.get('code')!)
   expect(tokens).toMatchObject({
     access_token: expect.stringMatching(/^zxm_/),
-    scope,
+    scope: scopes.join(' '),
     token_type: 'Bearer',
   })
   expect(tokens!.expires_in).toBeGreaterThan(0)
@@ -167,9 +174,21 @@ test('a real MCP SDK client discovers OAuth and manages the same grants as the a
     expect((await client.listTools()).tools.map(({ name }) => name)).toEqual([
       'search_documents',
       'get_document',
+      'list_oauth_apps',
+      'register_oauth_app',
+      'update_oauth_app_scopes',
+      'clear_oauth_app_tokens',
+      'unregister_oauth_app',
       register,
       unregister,
     ])
+    expect(await client.callTool({ name: 'list_oauth_apps' })).toMatchObject({
+      structuredContent: {
+        apps: expect.arrayContaining([
+          expect.objectContaining({ clientId: registered.client_id, scopes, activeTokens: 1 }),
+        ]),
+      },
+    })
     const repository = { id: '123456', repository: 'zixiao-labs/Handbook' }
     expect(
       await client.callTool({
@@ -331,7 +350,7 @@ test('OAuth requires explicit email-admin approval, exact bindings and a single-
   }
 })
 
-function exchangeCode(flow: Awaited<ReturnType<typeof startFlow>>, code: string) {
+function exchangeCode(flow: Awaited<ReturnType<typeof startFlow>>, code: string, overrides = {}) {
   return request(
     `${oauth}/token`,
     form({
@@ -341,6 +360,7 @@ function exchangeCode(flow: Awaited<ReturnType<typeof startFlow>>, code: string)
       code,
       code_verifier: flow.verifier,
       resource,
+      ...overrides,
     }),
   )
 }
@@ -351,7 +371,7 @@ async function tokenFor(app: OAuthApp, cookie: string) {
   const issued = await exchangeCode(flow, code)
   expect(issued.status).toBe(200)
   const { access_token, scope } = await issued.json()
-  expect(scope).toBe(app.scope)
+  expect(scope).toBe(app.scopes.join(' '))
   return access_token as string
 }
 
@@ -461,6 +481,18 @@ test('rollback with the same database and secret cannot treat new read-only gran
   const { access_token, scope } = await issued.json()
   expect(scope).toBe('docs:read')
   expect(legacyFindToken(access_token)).toBeUndefined()
+  // The immediately preceding release used v2 credentials but likewise could
+  // not distinguish a granted subset from the registered app's full scope.
+  const v2Type = 'portal-oauth-v2-consent+jwt'
+  const v2Key = createHmac('sha256', testSecret).update(v2Type).digest()
+  await expect(jwtVerify(pending, v2Key, { typ: v2Type })).rejects.toThrow()
+  const v2Digest = createHmac('sha256', testSecret)
+    .update('portal-oauth-v2-token\0')
+    .update(access_token)
+    .digest('hex')
+  expect(
+    db.prepare('SELECT 1 FROM mcp_grants WHERE credential_hash=?').get(v2Digest),
+  ).toBeUndefined()
   expect((await request(resource, { headers: bearer(access_token) })).status).toBe(405)
 })
 
@@ -500,7 +532,7 @@ test('employee apps share one lifecycle between the account API and MCP; visitor
     await (
       await request(`${oauth}/consent`, { headers: { cookie: cookieFrom(flow.pending) } })
     ).json(),
-  ).toMatchObject({ stage: 'sign-in', appName: app.name, scope: 'docs:read' })
+  ).toMatchObject({ stage: 'sign-in', appName: app.name, scopes: ['docs:read'] })
   const first = await tokenFor(app, visitor)
   const second = await tokenFor(app, colleague)
   const client = await connect(first)
@@ -596,7 +628,7 @@ test('employee apps share one lifecycle between the account API and MCP; visitor
     ).toMatchObject({ isError: true })
     expect(
       await control.callTool({ name: 'register_oauth_app', arguments: registration }),
-    ).toMatchObject({ structuredContent: { scope: 'docs:read', activeTokens: 0 } })
+    ).toMatchObject({ structuredContent: { scopes: ['docs:read'], activeTokens: 0 } })
     const other = await registerApp(colleague, 'docs:read')
     expect(
       await control.callTool({
@@ -645,6 +677,122 @@ test('employee apps share one lifecycle between the account API and MCP; visitor
     ).toBe(403)
     expect((await startFlow({}, app)).pending.status).toBe(400)
     expect((await request(resource, { headers: bearer(replaced) })).status).toBe(401)
+  } finally {
+    await control.close()
+  }
+})
+
+test('authorization and MCP tools use the approved subset, not the app allowlist', async () => {
+  const owner = await browserSession(adminEmail)
+  const githubOwner = await browserSession(adminEmail, 'github')
+  const visitor = await browserSession('subset-reader@example.org', 'github')
+  const app = await registerApp(owner, ['oauth:apps', 'docs:read'])
+  expect(app.scopes).toEqual(['docs:read', 'oauth:apps'])
+
+  for (const scope of ['', 'docs:read docs:repositories']) {
+    const { pending } = await startFlow({ scope }, app)
+    expect(new URL(pending.headers.get('location')!).searchParams.get('error')).toBe(
+      'invalid_scope',
+    )
+  }
+  const full = await startFlow({ scope: 'oauth:apps docs:read' }, app)
+  const fullHeaders = (session: string) => ({
+    cookie: `${session}; ${cookieFrom(full.pending)}`,
+    origin,
+  })
+  expect((await request(`${oauth}/consent`, { headers: fullHeaders(visitor) })).status).toBe(403)
+  expect(
+    await (await request(`${oauth}/consent`, { headers: fullHeaders(githubOwner) })).json(),
+  ).toMatchObject({ stage: 'work-email', scopes: app.scopes })
+
+  const flow = await startFlow({ scope: 'docs:read' }, app)
+  const view = await request(`${oauth}/consent`, {
+    headers: { cookie: `${visitor}; ${cookieFrom(flow.pending)}` },
+  })
+  expect(await view.json()).toMatchObject({ stage: 'approve', scopes: ['docs:read'] })
+  const code = (await approve(flow.pending, visitor)).get('code')!
+  const { access_token, scope: issued } = await (
+    await exchangeCode(flow, code, { scope: 'docs:read oauth:apps' })
+  ).json()
+  expect(issued).toBe('docs:read')
+  const client = await connect(access_token)
+  try {
+    expect((await client.listTools()).tools.map(({ name }) => name)).toEqual([
+      'search_documents',
+      'get_document',
+    ])
+    expect(await client.callTool({ name: 'list_oauth_apps' })).toMatchObject({ isError: true })
+  } finally {
+    await client.close()
+  }
+})
+
+test('owners can replace app scopes without replacing the client ID or reusing old consent', async () => {
+  const owner = await browserSession('scope-owner@zixiaolabs.com')
+  const other = await browserSession('scope-colleague@zixiaolabs.com')
+  const app = await registerApp(owner, ['docs:read', 'oauth:apps'])
+  const { clientId } = app
+  const path = `${oauthAppsPath}/${clientId}`
+  const update = (scopes: string[], cookie = owner, source = origin) => {
+    const input = jsonBody({ scopes }, cookie)
+    return request(path, {
+      ...input,
+      method: 'PATCH',
+      headers: { ...input.headers, origin: source },
+    })
+  }
+
+  const token = await tokenFor(app, owner)
+  const approved = await startFlow({}, app)
+  const code = (await approve(approved.pending, owner)).get('code')!
+  const pending = await startFlow({}, app)
+  const headers = { cookie: `${owner}; ${cookieFrom(pending.pending)}`, origin }
+  const { id } = await (await request(`${oauth}/consent`, { headers })).json()
+  expect(id).toBeDefined()
+  expect((await update(['docs:read'], '')).status).toBe(401)
+  expect((await update(['docs:read'], owner, 'https://elsewhere.example')).status).toBe(403)
+  expect((await update(['docs:read'], other)).status).toBe(404)
+  expect((await update([])).status).toBe(400)
+  expect((await update(['docs:read', 'unknown'])).status).toBe(400)
+  expect((await update(['docs:read', 'docs:repositories'])).status).toBe(403)
+  expect(await (await update(['oauth:apps', 'docs:read'])).json()).toEqual({
+    clientId,
+    scopes: app.scopes,
+    changed: false,
+  })
+  expect((await request(resource, { headers: bearer(token) })).status).toBe(405)
+
+  const updated = ['oauth:apps'] satisfies OAuthScope[]
+  expect(await (await update(updated)).json()).toEqual({ clientId, scopes: updated, changed: true })
+  expect((await request(resource, { headers: bearer(token) })).status).toBe(401)
+  expect(await (await exchangeCode(approved, code)).json()).toMatchObject({
+    error: 'invalid_grant',
+  })
+  expect((await request(`${oauth}/consent`, { headers })).status).toBe(409)
+  expect(await (await request(oauthAppsPath, { headers: { cookie: owner } })).json()).toMatchObject(
+    {
+      apps: [{ clientId, scopes: updated, redirectUris: [callback], activeTokens: 0 }],
+    },
+  )
+
+  const current = await tokenFor({ ...app, scopes: updated }, owner)
+  const control = await connect(current)
+  try {
+    const edit = (clientId: string, scopes: OAuthScope[]) =>
+      control.callTool({ name: 'update_oauth_app_scopes', arguments: { clientId, scopes } })
+    expect(await edit((await registerApp(other, 'docs:read')).clientId, updated)).toMatchObject({
+      isError: true,
+    })
+    expect(await edit(clientId, ['oauth:apps', 'docs:repositories'])).toMatchObject({
+      isError: true,
+    })
+    expect(await edit(clientId, app.scopes)).toMatchObject({
+      structuredContent: { clientId, scopes: app.scopes, changed: true },
+    })
+    expect((await request(resource, { headers: bearer(current) })).status).toBe(401)
+    expect(
+      (await request(`${oauth}/consent`, form({ id, decision: 'approve' }, headers))).status,
+    ).toBe(409)
   } finally {
     await control.close()
   }

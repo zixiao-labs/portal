@@ -396,19 +396,8 @@ h2 {
 .oauth-form > button {
   justify-self: start;
 }
-.oauth-scope {
-  display: grid;
-  gap: 4px;
-  font: 400 14px/20px var(--zx-font);
-}
-.oauth-scope select {
+.oauth-scope .zx-checkbox {
   min-height: 44px;
-  padding-inline: 12px;
-  background: var(--zx-surface);
-  color: var(--zx-text);
-  border: var(--zx-border-width) solid var(--zx-control-border);
-  border-radius: var(--zx-radius);
-  font-size: 16px;
 }
 .oauth-list {
   list-style: none;
