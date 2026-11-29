@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { createRemoteJWKSet, jwtVerify, type JWTPayload } from 'jose'
 import rehypeParse from 'rehype-parse'
 import rehypeRaw from 'rehype-raw'
@@ -12,7 +13,7 @@ import { organization, organizationRepository, validNumericId } from '../deploym
 import { collectionPath, llmsPath } from '../doc-path'
 import { config } from './config'
 import { HttpError, readJson } from './http'
-import { canPublish, store, transaction, type Article } from './store'
+import { canPublish, store, type Article } from './store'
 
 const issuer = 'https://token.actions.githubusercontent.com'
 const keys = createRemoteJWKSet(new URL(`${issuer}/.well-known/jwks`))
@@ -143,21 +144,21 @@ export async function renderArticle(path: string, source: string): Promise<Artic
     let summary = ''
     walk(tree, (node, parent) => {
       if (node.type === 'element' && node.tagName === 'h1') {
-        const heading = text(node).replace(/\s+/g, ' ').trim().slice(0, 120)
+        const heading = text(node).replace(/\s+/g, ' ').trim().slice(0, 120).toWellFormed()
         if (!title && heading && parent) {
           title = heading
           parent.children = parent.children?.filter((child) => child !== node)
         } else node.tagName = 'h2'
       }
       if (!summary && node.type === 'element' && node.tagName === 'p') {
-        summary = text(node).replace(/\s+/g, ' ').trim().slice(0, 160)
+        summary = text(node).replace(/\s+/g, ' ').trim().slice(0, 160).toWellFormed()
       }
     })
     return {
       slug,
       title: title || slug.split('/').at(-1)!,
       summary,
-      html: renderer.stringify(tree),
+      html: renderer.stringify(tree).toWellFormed(),
       format,
     }
   } catch (error) {
@@ -167,37 +168,40 @@ export async function renderArticle(path: string, source: string): Promise<Artic
 }
 
 type Identity = ReturnType<typeof actionsClaims>
-export function replaceCollection(identity: Identity, articles: Article[], db = store()) {
+export async function replaceCollection(identity: Identity, articles: Article[], db = store()) {
   const { repository } = identity
   const name = repository.split('/')[1]
-  transaction(db, () => {
-    if (!canPublish(identity.repositoryId, repository, db))
+  await db.transaction(async (tx) => {
+    if (!(await canPublish(identity.repositoryId, repository, tx)))
       throw new HttpError(403, '此仓库没有文档发布权限。')
     const published = Math.floor(Date.now() / 1000)
     if (identity.expires <= published) throw new HttpError(403, '工作流身份已过期。')
-    db.prepare('DELETE FROM publish_runs WHERE expires<=?').run(published)
-    const registered = db
-      .prepare('INSERT OR IGNORE INTO publish_runs VALUES (?, ?)')
-      .run(identity.jwtId, identity.expires)
-    if (!registered.changes) throw new HttpError(409, '本次工作流身份已用于发布。')
-    const existing = db
-      .prepare('SELECT name, repository_id FROM collections WHERE name=? OR repository_id=?')
-      .get(name, identity.repositoryId)
+    await tx.query('DELETE FROM publish_runs WHERE expires<=$1', [published])
+    const registered = await tx.query(
+      'INSERT INTO publish_runs VALUES ($1, $2) ON CONFLICT DO NOTHING',
+      [identity.jwtId, identity.expires],
+    )
+    if (!registered.rowCount) throw new HttpError(409, '本次工作流身份已用于发布。')
+    const existing = await tx.one(
+      'SELECT name, repository_id FROM collections WHERE name=$1 OR repository_id=$2',
+      [name, identity.repositoryId],
+    )
     if (existing && (existing.repository_id !== identity.repositoryId || existing.name !== name)) {
       throw new HttpError(409, '该仓库或文档集合需要管理员迁移。')
     }
-    db.prepare(`INSERT INTO collections VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT(name) DO UPDATE SET revision=excluded.revision, published=excluded.published`).run(
-      name,
-      repository,
-      identity.repositoryId,
-      identity.revision,
-      published,
+    await tx.query(
+      `INSERT INTO collections VALUES ($1, $2, $3, $4, $5)
+      ON CONFLICT(name) DO UPDATE SET revision=excluded.revision, published=excluded.published`,
+      [name, repository, identity.repositoryId, identity.revision, published],
     )
-    db.prepare('DELETE FROM articles WHERE collection=?').run(name)
-    const insert = db.prepare('INSERT INTO articles VALUES (?, ?, ?, ?, ?, ?)')
-    for (const article of articles)
-      insert.run(name, article.slug, article.title, article.summary, article.html, article.format)
+    await tx.query('DELETE FROM articles WHERE collection=$1', [name])
+    await tx.query(
+      `INSERT INTO articles (collection, slug, title, summary, html, format)
+      SELECT $1, slug, title, summary, html, format FROM jsonb_to_recordset($2::jsonb)
+      AS article(slug text, title text, summary text, html text, format text)`,
+      [name, JSON.stringify(articles)],
+    )
+    await tx.query('UPDATE portal_database SET document_version=$1 WHERE singleton', [randomUUID()])
   })
   return name
 }
@@ -224,7 +228,7 @@ export async function publish(request: Request) {
     throw new HttpError(403, '无法验证 GitHub Actions OIDC 身份。')
   }
   const identity = actionsClaims(claims, orgId)
-  if (!canPublish(identity.repositoryId, identity.repository))
+  if (!(await canPublish(identity.repositoryId, identity.repository)))
     throw new HttpError(403, '此仓库没有文档发布权限。')
   const { files } = await readJson(request, 2 * 1024 * 1024)
   if (!Array.isArray(files) || !files.length || files.length > 250) {
@@ -236,16 +240,17 @@ export async function publish(request: Request) {
     if (
       typeof file?.path !== 'string' ||
       typeof file?.content !== 'string' ||
-      file.content.length > 120_000
+      file.content.length > 120_000 ||
+      file.content.includes('\0')
     ) {
-      throw new HttpError(400, '无效文档或单篇文档超过 120,000 字符。')
+      throw new HttpError(400, '无效文档（包含 NUL 字符或单篇超过 120,000 字符）。')
     }
     const document = await renderArticle(file.path, file.content)
     if (slugs.has(document.slug)) throw new HttpError(400, `文档路由重复：${document.slug}`)
     slugs.add(document.slug)
     articles.push(document)
   }
-  const collection = replaceCollection(identity, articles)
+  const collection = await replaceCollection(identity, articles)
   return {
     collection,
     count: articles.length,

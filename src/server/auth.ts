@@ -5,7 +5,7 @@ import { config } from './config'
 import { cookie, cookieName, hash, HttpError, json, opaque, setCookie } from './http'
 import { activeSession, newSession, session } from './session'
 import { smtpFailure, smtpSettings } from './smtp.mjs'
-import { store, transaction, type User } from './store'
+import { store, type Database, type User } from './store'
 
 const codeAge = 600
 const now = () => Math.floor(Date.now() / 1000)
@@ -36,28 +36,32 @@ export function employeeLoginEmail(value: unknown) {
 }
 
 export function verifiedEmailUser(email: string, db = store()) {
-  return transaction(db, () => {
-    db.prepare(`INSERT INTO users(email, employee) VALUES (?, ?)
-      ON CONFLICT(email) DO NOTHING`).run(email, Number(isEmployeeEmail(email)))
-    return db.prepare('SELECT * FROM users WHERE email=?').get(email) as User
+  return db.transaction(async (tx) => {
+    await tx.query(
+      `INSERT INTO users(email, employee) VALUES ($1, $2)
+      ON CONFLICT(email) DO NOTHING`,
+      [email, Number(isEmployeeEmail(email))],
+    )
+    return (await tx.one<User>('SELECT * FROM users WHERE email=$1', [email]))!
   })
 }
 
-function userByGithubId(githubId: string, db = store()) {
-  return db.prepare('SELECT * FROM users WHERE github_id=?').get(githubId) as User | undefined
+function userByGithubId(githubId: string, db: Database) {
+  return db.one<User>('SELECT * FROM users WHERE github_id=$1', [githubId])
 }
 
 export function registerGithubUser(email: string, githubId: string, db = store()) {
-  return transaction(db, () => {
-    const linked = userByGithubId(githubId, db)
+  return db.transaction(async (tx) => {
+    const linked = await userByGithubId(githubId, tx)
     if (linked) {
       if (linked.email !== email) throw new HttpError(409, 'GitHub 主邮箱与原门户账户不匹配。')
       return linked
     }
-    const created = db
-      .prepare(`INSERT INTO users(email, employee, github_id) VALUES (?, ?, ?)
-        ON CONFLICT(email) DO NOTHING RETURNING *`)
-      .get(email, Number(isEmployeeEmail(email)), githubId) as User | undefined
+    const created = await tx.one<User>(
+      `INSERT INTO users(email, employee, github_id) VALUES ($1, $2, $3)
+        ON CONFLICT(email) DO NOTHING RETURNING *`,
+      [email, Number(isEmployeeEmail(email)), githubId],
+    )
     if (!created) throw new HttpError(409, '此邮箱已有账户，请登录原账户后绑定 GitHub。')
     return created
   })
@@ -83,25 +87,25 @@ export async function sendCode(body: Record<string, unknown>) {
   const time = now()
   const browser = opaque()
   const code = String(randomInt(1_000_000)).padStart(6, '0')
-  transaction(db, () => {
-    const limit = db.prepare('SELECT created FROM email_codes WHERE email=?').get(email)
+  await db.transaction(async (tx) => {
+    const limit = await tx.one('SELECT created FROM email_codes WHERE email=$1', [email])
     if (limit && Number(limit.created) > time - 60)
       throw new HttpError(429, '请等待 60 秒后再获取验证码。')
     const bucket = Math.floor(time / 60)
-    db.prepare('DELETE FROM login_limits WHERE bucket < ?').run(bucket)
-    db.prepare('DELETE FROM email_codes WHERE expires <= ?').run(time)
-    const result = db
-      .prepare(`INSERT INTO login_limits VALUES (?, 1)
-      ON CONFLICT(bucket) DO UPDATE SET count=count+1 RETURNING count`)
-      .get(bucket)
+    await tx.query('DELETE FROM login_limits WHERE bucket < $1', [bucket])
+    await tx.query('DELETE FROM email_codes WHERE expires <= $1', [time])
+    const result = await tx.one(
+      `INSERT INTO login_limits VALUES ($1, 1)
+      ON CONFLICT(bucket) DO UPDATE SET count=login_limits.count+1 RETURNING count`,
+      [bucket],
+    )
     if (Number(result?.count) > 30) throw new HttpError(429, '请求过多，请稍后再试。')
-    db.prepare(`INSERT OR REPLACE INTO email_codes(email, hash, browser_hash, expires, created)
-      VALUES (?, ?, ?, ?, ?)`).run(
-      email,
-      codeHash(cfg.secret, email, browser, code),
-      hash(browser),
-      time + codeAge,
-      time,
+    await tx.query(
+      `INSERT INTO email_codes(email, hash, browser_hash, expires, created)
+      VALUES ($1, $2, $3, $4, $5) ON CONFLICT(email) DO UPDATE SET
+      hash=excluded.hash, browser_hash=excluded.browser_hash, expires=excluded.expires,
+      created=excluded.created, attempts=0`,
+      [email, codeHash(cfg.secret, email, browser, code), hash(browser), time + codeAge, time],
     )
   })
   try {
@@ -114,7 +118,12 @@ export async function sendCode(body: Record<string, unknown>) {
     })
   } catch (error) {
     console.error('Portal SMTP send failed:', smtpFailure(error))
-    db.prepare('DELETE FROM email_codes WHERE email=? AND browser_hash=?').run(email, hash(browser))
+    await db.transaction((tx) =>
+      tx.query('DELETE FROM email_codes WHERE email=$1 AND browser_hash=$2', [
+        email,
+        hash(browser),
+      ]),
+    )
     throw new HttpError(503, '暂时无法发送邮件，请稍后再试。')
   }
   return json({ ok: true }, 200, [
@@ -132,11 +141,12 @@ export async function checkCode(request: Request, body: Record<string, unknown>)
     throw new HttpError(400, '请在获取验证码的浏览器输入 6 位验证码。')
   }
   const db = store()
-  const verified = transaction(db, () => {
-    const attempt = db
-      .prepare(`UPDATE email_codes SET attempts=attempts+1 WHERE email=? AND browser_hash=?
-      AND expires>? AND attempts<5 RETURNING hash`)
-      .get(email, hash(browser), now())
+  const verified = await db.transaction(async (tx) => {
+    const attempt = await tx.one<{ hash: string }>(
+      `UPDATE email_codes SET attempts=attempts+1 WHERE email=$1 AND browser_hash=$2
+      AND expires>$3 AND attempts<5 RETURNING hash`,
+      [email, hash(browser), now()],
+    )
     if (
       !attempt ||
       !timingSafeEqual(
@@ -146,12 +156,12 @@ export async function checkCode(request: Request, body: Record<string, unknown>)
     ) {
       return false
     }
-    db.prepare('DELETE FROM email_codes WHERE email=?').run(email)
+    await tx.query('DELETE FROM email_codes WHERE email=$1', [email])
     return true
   })
   if (!verified) throw new HttpError(400, '验证码错误、已过期或尝试次数已用完。')
   return json({ ok: true }, 200, [
-    await newSession(request, verifiedEmailUser(email), 'email'),
+    await newSession(request, await verifiedEmailUser(email), 'email'),
     setCookie(cfg.origin, name, '', 0),
   ])
 }
@@ -178,14 +188,17 @@ export async function startGithub(request: Request, link = false) {
   const verifier = opaque()
   const challenge = hash(verifier)
   const time = now()
-  const db = store()
-  db.prepare('DELETE FROM github_flows WHERE expires<=?').run(time)
-  db.prepare('INSERT INTO github_flows VALUES (?, ?, ?, ?)').run(
-    hash(state),
-    challenge,
-    time + codeAge,
-    current?.tokenHash ?? null,
-  )
+  await store().transaction(async (tx) => {
+    if (current && !(await activeSession(current.tokenHash, current.user.id, tx)))
+      throw new HttpError(401, '请先登录。')
+    await tx.query('DELETE FROM github_flows WHERE expires<=$1', [time])
+    await tx.query('INSERT INTO github_flows VALUES ($1, $2, $3, $4)', [
+      hash(state),
+      challenge,
+      time + codeAge,
+      current?.tokenHash ?? null,
+    ])
+  })
 
   const url = new URL('https://github.com/login/oauth/authorize')
   url.search = new URLSearchParams({
@@ -210,15 +223,14 @@ export async function startGithub(request: Request, link = false) {
 }
 
 function linkGithub(tokenHash: string, userId: string, githubId: string) {
-  const db = store()
-  transaction(db, () => {
-    const user = activeSession(tokenHash, userId)
+  return store().transaction(async (tx) => {
+    const user = await activeSession(tokenHash, userId, tx)
     if (!user?.employee || !isEmployeeEmail(user.email))
       throw new HttpError(403, '员工会话已失效。')
-    if (user.github_id || userByGithubId(githubId, db))
+    if (user.github_id || (await userByGithubId(githubId, tx)))
       throw new HttpError(409, '该 GitHub 账户已关联门户账户。')
-    db.prepare('UPDATE users SET github_id=? WHERE id=?').run(githubId, user.id)
-    db.prepare('INSERT INTO employee_github_links VALUES (?)').run(githubId)
+    await tx.query('UPDATE users SET github_id=$1 WHERE id=$2', [githubId, user.id])
+    await tx.query('INSERT INTO employee_github_links VALUES ($1)', [githubId])
   })
 }
 
@@ -246,10 +258,13 @@ export async function finishGithub(request: Request) {
   }
   if (!proofFormat.test(state) || !proofFormat.test(verifier))
     return redirect('/login?error=github')
-  const flow = store()
-    .prepare(`DELETE FROM github_flows WHERE state_hash=? AND verifier_hash=? AND expires>?
-      RETURNING session_hash`)
-    .get(hash(state), hash(verifier), now()) as { session_hash: string | null } | undefined
+  const flow = await store().transaction((tx) =>
+    tx.one<{ session_hash: string | null }>(
+      `DELETE FROM github_flows WHERE state_hash=$1 AND verifier_hash=$2 AND expires>$3
+      RETURNING session_hash`,
+      [hash(state), hash(verifier), now()],
+    ),
+  )
   if (!flow) return redirect('/login?error=github')
 
   const linking = flow.session_hash !== null
@@ -289,15 +304,16 @@ export async function finishGithub(request: Request) {
     if (!Number.isSafeInteger(profile.id) || profile.id <= 0) throw new Error()
     const githubId = String(profile.id)
     if (current) {
-      linkGithub(current.tokenHash, String(current.user.id), githubId)
+      await linkGithub(current.tokenHash, current.user.id, githubId)
       return redirect('/account?github=linked')
     }
     // An explicit employee binding already proved ownership of both accounts.
     // Legacy OAuth-only accounts still require their original verified primary email.
-    let user = store()
-      .prepare(`SELECT users.* FROM employee_github_links
-        JOIN users USING (github_id) WHERE github_id=?`)
-      .get(githubId) as User | undefined
+    let user = await store().one<User>(
+      `SELECT users.* FROM employee_github_links
+        JOIN users USING (github_id) WHERE github_id=$1`,
+      [githubId],
+    )
     if (!user) {
       const emails = (await get('/user/emails?per_page=100')) as {
         email: string
@@ -306,7 +322,7 @@ export async function finishGithub(request: Request) {
       }[]
       const selected = emails.find((item) => item.primary === true && item.verified === true)
       if (!selected) return redirect('/login?error=email')
-      user = registerGithubUser(normalizeEmail(selected.email), githubId)
+      user = await registerGithubUser(normalizeEmail(selected.email), githubId)
     }
     return redirect('/account', await newSession(request, user, 'github'))
   } catch (error) {

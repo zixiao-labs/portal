@@ -12,6 +12,7 @@ import { hash, opaque } from '../../src/server/http'
 import { mcpMetadata } from '../../src/server/mcp-auth'
 import { newSession } from '../../src/server/session'
 import { canPublish, store } from '../../src/server/store'
+import { testDatabase } from '../database'
 
 const origin = 'http://localhost:3000'
 const resource = `${origin}/api/mcp`
@@ -32,16 +33,17 @@ const form = (body: Record<string, string>, headers?: HeadersInit) => ({
   body: new URLSearchParams(body),
 })
 
-beforeAll(() => {
-  vi.stubEnv('SQLITE_PATH', ':memory:')
+let database: Awaited<ReturnType<typeof testDatabase>> | undefined
+beforeAll(async () => {
+  database = await testDatabase()
   vi.stubEnv('PORTAL_RUNTIME_MODE', 'test')
   vi.stubEnv('PORTAL_ORIGIN', origin)
   vi.stubEnv('PORTAL_ADMIN_EMAILS', adminEmail)
   vi.stubEnv('PORTAL_SECRET', testSecret)
   vi.stubEnv('GITHUB_ORG_ID', '11')
 })
-afterAll(() => {
-  store().close()
+afterAll(async () => {
+  await database?.[Symbol.asyncDispose]()
   vi.unstubAllEnvs()
 })
 
@@ -53,7 +55,9 @@ async function request(input: URL | string | Request, init?: RequestInit) {
 }
 
 async function browserSession(email: string, method: 'email' | 'github' = 'email') {
-  return (await newSession(new Request(origin), verifiedEmailUser(email), method)).split(';')[0]
+  return (await newSession(new Request(origin), await verifiedEmailUser(email), method)).split(
+    ';',
+  )[0]
 }
 
 function cookieFrom(response: Response) {
@@ -158,7 +162,7 @@ test('a real MCP SDK client discovers OAuth and manages the same grants as the a
   expect(tokens!.expires_in).toBeLessThanOrEqual(1800)
   expect(tokens?.refresh_token).toBeUndefined()
   expect(
-    store().prepare('SELECT credential_hash FROM mcp_grants WHERE code_challenge IS NULL').get()
+    (await store().one('SELECT credential_hash FROM mcp_grants WHERE code_challenge IS NULL'))
       ?.credential_hash,
   ).toMatch(/^[a-f0-9]{64}$/)
 
@@ -199,25 +203,25 @@ test('a real MCP SDK client discovers OAuth and manages the same grants as the a
     expect(await client.callTool({ name: register, arguments: repository })).toMatchObject({
       structuredContent: { id: repository.id, repository: 'zixiao-labs/handbook' },
     })
-    expect(canPublish(repository.id, 'zixiao-labs/handbook')).toBe(true)
+    expect(await canPublish(repository.id, 'zixiao-labs/handbook')).toBe(true)
     expect(await client.callTool({ name: register, arguments: repository })).toMatchObject({
       isError: true,
     })
     const adminList = await request('/api/admin/repositories', { headers: { cookie } })
     expect(await adminList.json()).toMatchObject({ repositories: [{ id: repository.id }] })
     const db = store()
-    db.prepare('INSERT INTO collections VALUES (?, ?, ?, ?, ?)').run(
+    await db.query('INSERT INTO collections VALUES ($1, $2, $3, $4, $5)', [
       'handbook',
       'zixiao-labs/handbook',
       repository.id,
       'a'.repeat(40),
       1,
-    )
+    ])
     expect(
       await client.callTool({ name: unregister, arguments: { id: repository.id } }),
     ).toMatchObject({ structuredContent: { id: repository.id, removed: true } })
-    expect(canPublish(repository.id, 'zixiao-labs/handbook')).toBe(false)
-    expect(db.prepare('SELECT 1 FROM collections WHERE name=?').get('handbook')).toBeDefined()
+    expect(await canPublish(repository.id, 'zixiao-labs/handbook')).toBe(false)
+    expect(await db.one('SELECT 1 FROM collections WHERE name=$1', ['handbook'])).toBeDefined()
     expect(
       await client.callTool({ name: unregister, arguments: { id: repository.id } }),
     ).toMatchObject({ structuredContent: { id: repository.id, removed: false } })
@@ -325,11 +329,15 @@ test('OAuth requires explicit email-admin approval, exact bindings and a single-
   ).toBe(200)
   expect((await request(resource, { headers: bearer(access_token) })).status).toBe(405)
   const db = store()
-  const setExpiry = db.prepare(`UPDATE mcp_grants SET expires=?
-    WHERE credential_hash IS NOT NULL AND code_challenge IS NULL AND client_hash=?`)
-  setExpiry.run(1, hash(client_id))
+  const setExpiry = (expires: number) =>
+    db.query(
+      `UPDATE mcp_grants SET expires=$1
+    WHERE credential_hash IS NOT NULL AND code_challenge IS NULL AND client_hash=$2`,
+      [expires, hash(client_id)],
+    )
+  await setExpiry(1)
   expect((await request(resource, { headers: bearer(access_token) })).status).toBe(401)
-  setExpiry.run(Math.floor(Date.now() / 1000) + 60, hash(client_id))
+  await setExpiry(Math.floor(Date.now() / 1000) + 60)
   expect(
     (await request('/api/auth/logout', { method: 'POST', headers: { origin, cookie: admin } }))
       .status,
@@ -425,62 +433,65 @@ test('rollback with the same database and secret cannot treat new read-only gran
   const time = Math.floor(Date.now() / 1000)
   const adminGrant = `SELECT g.flow_id FROM mcp_grants g
     JOIN sessions s ON s.hash=g.session_hash JOIN users u ON u.id=s.user_id
-    WHERE g.credential_hash=? AND g.resource=? AND g.expires>? AND s.expires>?
-      AND u.employee=1 AND u.email=?
+    WHERE g.credential_hash=$1 AND g.resource=$2 AND g.expires>$3 AND s.expires>$3
+      AND u.employee=1 AND u.email=$4
       AND NOT EXISTS (SELECT 1 FROM suspended_users WHERE user_id=u.id)`
-  const legacyCodeLookup = db.prepare(`${adminGrant}
-    AND g.client_hash=? AND g.redirect_uri=? AND g.code_challenge=?`)
-  const legacyTokenLookup = db.prepare(`${adminGrant} AND g.code_challenge IS NULL`)
   const legacyFindCode = (value: string) =>
-    legacyCodeLookup.get(
+    db.one(`${adminGrant} AND g.client_hash=$5 AND g.redirect_uri=$6 AND g.code_challenge=$7`, [
       legacyDigest(value),
       resource,
-      time,
       time,
       adminEmail,
       hash(app.clientId),
       callback,
       hash(flow.verifier),
-    )
+    ])
   const legacyFindToken = (value: string) =>
-    legacyTokenLookup.get(legacyDigest(value), resource, time, time, adminEmail)
+    db.one(`${adminGrant} AND g.code_challenge IS NULL`, [
+      legacyDigest(value),
+      resource,
+      time,
+      adminEmail,
+    ])
 
   // Positive controls: even with otherwise valid session, client, redirect,
   // PKCE, expiry and admin role, the two releases only accept their own digests.
   const legacyCode = opaque()
   const legacyToken = `zxm_${opaque()}`
-  const seedLegacyGrant = db.prepare(`INSERT INTO mcp_grants
-    (flow_id, credential_hash, session_hash, client_hash, resource, redirect_uri, code_challenge, expires)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
   for (const [value, challenge] of [
     [legacyCode, hash(flow.verifier)],
     [legacyToken, null],
   ] as const) {
-    seedLegacyGrant.run(
-      opaque(),
-      legacyDigest(value),
-      hash(admin.split('=')[1]),
-      hash(app.clientId),
-      resource,
-      callback,
-      challenge,
-      time + 60,
+    await db.query(
+      `INSERT INTO mcp_grants
+      (flow_id, credential_hash, session_hash, client_hash, resource, redirect_uri, code_challenge, expires, scopes)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'docs:read')`,
+      [
+        opaque(),
+        legacyDigest(value),
+        hash(admin.split('=')[1]),
+        hash(app.clientId),
+        resource,
+        callback,
+        challenge,
+        time + 60,
+      ],
     )
   }
-  expect(legacyFindCode(legacyCode)).toBeDefined()
-  expect(legacyFindToken(legacyToken)).toBeDefined()
+  expect(await legacyFindCode(legacyCode)).toBeDefined()
+  expect(await legacyFindToken(legacyToken)).toBeDefined()
   expect(await (await exchangeCode(flow, legacyCode)).json()).toMatchObject({
     error: 'invalid_grant',
   })
   expect((await request(resource, { headers: bearer(legacyToken) })).status).toBe(401)
 
   const code = (await approve(flow.pending, admin)).get('code')!
-  expect(legacyFindCode(code)).toBeUndefined()
+  expect(await legacyFindCode(code)).toBeUndefined()
   const issued = await exchangeCode(flow, code)
   expect(issued.status).toBe(200)
   const { access_token, scope } = await issued.json()
   expect(scope).toBe('docs:read')
-  expect(legacyFindToken(access_token)).toBeUndefined()
+  expect(await legacyFindToken(access_token)).toBeUndefined()
   // The immediately preceding release used v2 credentials but likewise could
   // not distinguish a granted subset from the registered app's full scope.
   const v2Type = 'portal-oauth-v2-consent+jwt'
@@ -491,7 +502,7 @@ test('rollback with the same database and secret cannot treat new read-only gran
     .update(access_token)
     .digest('hex')
   expect(
-    db.prepare('SELECT 1 FROM mcp_grants WHERE credential_hash=?').get(v2Digest),
+    await db.one('SELECT 1 FROM mcp_grants WHERE credential_hash=$1', [v2Digest]),
   ).toBeUndefined()
   expect((await request(resource, { headers: bearer(access_token) })).status).toBe(405)
 })
@@ -538,21 +549,21 @@ test('employee apps share one lifecycle between the account API and MCP; visitor
   const client = await connect(first)
   try {
     const db = store()
-    db.prepare('INSERT INTO collections VALUES (?, ?, ?, ?, ?)').run(
+    await db.query('INSERT INTO collections VALUES ($1, $2, $3, $4, $5)', [
       'mcp-docs',
       'zixiao-labs/mcp-docs',
       '999',
       'a'.repeat(40),
       1,
-    )
-    db.prepare('INSERT INTO articles VALUES (?, ?, ?, ?, ?, ?)').run(
+    ])
+    await db.query('INSERT INTO articles VALUES ($1, $2, $3, $4, $5, $6)', [
       'mcp-docs',
       'guide/install',
       'Install Portal',
       'Public setup',
       '<p>Public setup</p>',
       'markdown',
-    )
+    ])
     expect((await client.listTools()).tools.map(({ name }) => name)).toEqual([
       'search_documents',
       'get_document',

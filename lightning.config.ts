@@ -10,11 +10,13 @@ export default defineConfig({
           external: [
             '@lightning-js/lightning',
             /^@modelcontextprotocol\/sdk\//,
+            '@redis/client',
             'zod',
             'playwright',
             'pngjs',
             'sirv',
             'nodemailer',
+            'pg',
             'jose',
             'unified',
             'rehype-parse',

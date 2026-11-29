@@ -3,9 +3,15 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { findDocument, openStore } from '../../src/server/store'
+import { importSqlite } from '../../scripts/import-sqlite.mjs'
+import { verifiedEmailUser } from '../../src/server/auth'
+import { checkDatabase } from '../../src/server/database.mjs'
+import { findDocument } from '../../src/server/store'
+import { testDatabase } from '../database'
 
-test('opening a pre-JWT database adds OAuth flow storage without replacing existing data', async () => {
+test('imports historical accounts, documents and replay records without losing bigint IDs', async () => {
+  await using target = await testDatabase({ empty: true })
+  const { pool, db } = target
   const dir = await mkdtemp(join(tmpdir(), 'portal-migration-'))
   const path = join(dir, 'portal.sqlite')
   try {
@@ -37,7 +43,7 @@ test('opening a pre-JWT database adds OAuth flow storage without replacing exist
         CREATE TABLE publish_runs (jwt_id TEXT PRIMARY KEY, expires INTEGER NOT NULL);
         INSERT INTO users VALUES (17, 'editor@zixiaolabs.com', 1, '345');
         INSERT INTO users VALUES (18, 'former@zixiaolabs.com', 0, '999');
-        INSERT INTO users VALUES (19, 'reader@example.org', 0, '876');
+        INSERT INTO users VALUES (9007199254740993, 'reader@example.org', 0, '876');
         INSERT INTO sessions VALUES ('old-session-hash', 17, 9999999999);
         INSERT INTO tokens VALUES ('old-token-id', 'old-token-hash', 17, 'zixiao-labs/handbook', 1, 9999999999);
         INSERT INTO collections VALUES ('handbook', 'zixiao-labs/handbook', '42', 'prior-commit', 1);
@@ -45,42 +51,49 @@ test('opening a pre-JWT database adds OAuth flow storage without replacing exist
         INSERT INTO publish_runs VALUES ('old-jwt-id', 9999999999);
       `)
     }
-    {
-      using db = openStore(path)
-      expect(db.prepare('SELECT count(*) AS count FROM github_flows').get()?.count).toBe(0)
-      expect(db.prepare('SELECT count(*) AS count FROM cli_credentials').get()?.count).toBe(0)
-      expect(db.prepare('SELECT count(*) AS count FROM employee_github_links').get()?.count).toBe(0)
-      expect(db.prepare('SELECT count(*) AS count FROM suspended_users').get()?.count).toBe(0)
-      expect(db.prepare('SELECT count(*) AS count FROM publish_repositories').get()?.count).toBe(0)
-      expect(db.prepare('SELECT count(*) AS count FROM mcp_grants').get()?.count).toBe(0)
-      expect(db.prepare('SELECT count(*) AS count FROM oauth_app_registrations').get()?.count).toBe(
-        0,
-      )
-      expect(db.prepare('SELECT count(*) AS count FROM oauth_consumed_flows').get()?.count).toBe(0)
-    }
-    // Startup is idempotent. Rollback also still has the old table and data.
-    using db = openStore(path)
-    expect(db.prepare('SELECT * FROM users ORDER BY id').all()).toEqual([
-      { id: 17, email: 'editor@zixiaolabs.com', employee: 1, github_id: '345' },
-      { id: 18, email: 'former@zixiaolabs.com', employee: 0, github_id: '999' },
-      { id: 19, email: 'reader@example.org', employee: 0, github_id: '876' },
+    const { sha256, counts } = await importSqlite(pool, path)
+    expect(counts).toMatchObject({
+      users: 3,
+      sessions: 1,
+      collections: 1,
+      articles: 1,
+      publish_runs: 1,
+    })
+    expect(await checkDatabase(pool)).toMatchObject({
+      schema_version: 1,
+      sqlite_backup_sha256: sha256,
+    })
+    expect(await db.all('SELECT * FROM users ORDER BY id')).toEqual([
+      { id: '17', email: 'editor@zixiaolabs.com', employee: 1, github_id: '345' },
+      { id: '18', email: 'former@zixiaolabs.com', employee: 0, github_id: '999' },
+      { id: '9007199254740993', email: 'reader@example.org', employee: 0, github_id: '876' },
     ])
-    expect(findDocument('handbook', 'start', db)?.html).toBe('<p>Body</p>')
-    expect(db.prepare('SELECT repository_id, revision FROM collections').get()).toEqual({
+    expect((await findDocument('handbook', 'start', db))?.html).toBe('<p>Body</p>')
+    expect(await db.one('SELECT repository_id, revision FROM collections')).toEqual({
       repository_id: '42',
       revision: 'prior-commit',
     })
-    expect(db.prepare('SELECT hash FROM sessions').get()?.hash).toBe('old-session-hash')
-    expect(db.prepare('SELECT hash FROM tokens').get()?.hash).toBe('old-token-hash')
-    expect(db.prepare('SELECT jwt_id FROM publish_runs').get()?.jwt_id).toBe('old-jwt-id')
-    expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
-    expect(db.prepare('PRAGMA integrity_check').get()).toEqual({ integrity_check: 'ok' })
+    expect(await db.one('SELECT hash, expires FROM sessions')).toEqual({
+      hash: 'old-session-hash',
+      expires: '9999999999',
+    })
+    expect((await db.one('SELECT jwt_id FROM publish_runs'))?.jwt_id).toBe('old-jwt-id')
+    expect((await verifiedEmailUser('new@zixiaolabs.com', db)).id).toBe('9007199254740994')
+    await expect(importSqlite(pool, path)).rejects.toThrow('not empty')
+    await expect(importSqlite(pool, path, { allowAlreadyImported: true })).resolves.toEqual({
+      sha256,
+      reused: true,
+    })
+    using source = new DatabaseSync(path, { readOnly: true })
+    expect(source.prepare('SELECT hash FROM tokens').get()?.hash).toBe('old-token-hash')
   } finally {
     await rm(dir, { force: true, recursive: true })
   }
 })
 
 test('migration preserves existing OAuth registrations but discards grants without bound scopes', async () => {
+  await using target = await testDatabase({ empty: true })
+  const { pool, db: targetDb } = target
   const dir = await mkdtemp(join(tmpdir(), 'portal-oauth-migration-'))
   const path = join(dir, 'portal.sqlite')
   try {
@@ -95,6 +108,9 @@ test('migration preserves existing OAuth registrations but discards grants witho
           hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
           expires INTEGER NOT NULL
         );
+        CREATE TABLE collections (name TEXT PRIMARY KEY, repository TEXT, repository_id TEXT, revision TEXT, published INTEGER);
+        CREATE TABLE articles (collection TEXT, slug TEXT, title TEXT, summary TEXT, html TEXT, format TEXT);
+        CREATE TABLE publish_runs (jwt_id TEXT PRIMARY KEY, expires INTEGER);
         CREATE TABLE oauth_apps (
           client_id TEXT PRIMARY KEY, client_hash TEXT NOT NULL UNIQUE,
           owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -102,49 +118,68 @@ test('migration preserves existing OAuth registrations but discards grants witho
           scope TEXT NOT NULL CHECK(scope IN ('docs:read', 'oauth:apps', 'docs:repositories'))
         );
         CREATE INDEX oauth_apps_owner ON oauth_apps(owner_id);
+        CREATE TABLE oauth_app_registrations (
+          client_id TEXT PRIMARY KEY, client_hash TEXT NOT NULL UNIQUE,
+          owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          name TEXT NOT NULL, redirect_uris TEXT NOT NULL,
+          scopes TEXT NOT NULL, scope_revision INTEGER NOT NULL DEFAULT 0
+        );
         CREATE TABLE mcp_grants (
           flow_id TEXT NOT NULL PRIMARY KEY, credential_hash TEXT UNIQUE,
           session_hash TEXT NOT NULL REFERENCES sessions(hash) ON DELETE CASCADE,
           client_hash TEXT NOT NULL, resource TEXT NOT NULL, redirect_uri TEXT NOT NULL,
-          code_challenge TEXT, expires INTEGER NOT NULL
+          code_challenge TEXT, expires INTEGER NOT NULL, scopes TEXT
         );
         INSERT INTO users VALUES (17, 'owner@zixiaolabs.com', 1, NULL);
         INSERT INTO sessions VALUES ('session-hash', 17, 9999999999);
         INSERT INTO oauth_apps VALUES (
           'original-id', 'client-hash', 17, 'My App', '["https://example.org/callback"]', 'oauth:apps'
         );
+        INSERT INTO oauth_app_registrations VALUES (
+          'current-id', 'current-hash', 17, 'New App', '["https://example.net/callback"]', 'docs:read oauth:apps', 2
+        );
         INSERT INTO mcp_grants VALUES (
           'flow-id', 'token-hash', 'session-hash', 'client-hash', 'https://example.com/api/mcp',
-          'https://example.org/callback', NULL, 9999999999
+          'https://example.org/callback', NULL, 9999999999, NULL
+        ), (
+          'current-flow-id', 'current-token-hash', 'session-hash', 'current-hash', 'https://example.com/api/mcp',
+          'https://example.net/callback', NULL, 9999999999, 'docs:read'
         );
+        INSERT INTO articles VALUES ('missing', 'intro', 'Title', 'Summary', 'Body', 'md');
       `)
     }
+    // A bad PostgreSQL foreign key late in the transfer must not leave even
+    // earlier users, schema DDL, or a migration marker behind.
+    await expect(importSqlite(pool, path)).rejects.toMatchObject({ code: '23503' })
+    await expect(checkDatabase(pool)).rejects.toMatchObject({ code: '42P01' })
     {
-      using db = openStore(path)
-      expect(db.prepare('SELECT * FROM oauth_app_registrations').get()).toEqual({
-        client_id: 'original-id',
-        client_hash: 'client-hash',
-        owner_id: 17,
-        name: 'My App',
-        redirect_uris: '["https://example.org/callback"]',
-        scopes: 'oauth:apps',
-        scope_revision: 0,
-      })
-      expect(db.prepare('SELECT * FROM mcp_grants').all()).toEqual([])
-      expect(db.prepare('SELECT hash FROM sessions').get()?.hash).toBe('session-hash')
-      expect(
-        db.prepare("SELECT 1 FROM sqlite_schema WHERE name='oauth_apps'").get(),
-      ).toBeUndefined()
-      db.prepare('UPDATE oauth_app_registrations SET scopes=?, scope_revision=1').run(
-        'docs:read oauth:apps',
-      )
+      using source = new DatabaseSync(path)
+      source.exec('DELETE FROM articles')
     }
-    using db = openStore(path)
-    expect(db.prepare('SELECT scopes, scope_revision FROM oauth_app_registrations').get()).toEqual({
-      scopes: 'docs:read oauth:apps',
-      scope_revision: 1,
+    await importSqlite(pool, path)
+    expect(
+      await targetDb.one("SELECT * FROM oauth_app_registrations WHERE client_id='original-id'"),
+    ).toMatchObject({
+      client_id: 'original-id',
+      client_hash: 'client-hash',
+      owner_id: '17',
+      name: 'My App',
+      redirect_uris: '["https://example.org/callback"]',
+      scopes: 'oauth:apps',
+      scope_revision: 0,
     })
-    expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
+    expect(
+      await targetDb.all(
+        'SELECT client_id, scope_revision FROM oauth_app_registrations ORDER BY registration_order DESC',
+      ),
+    ).toEqual([
+      { client_id: 'current-id', scope_revision: 2 },
+      { client_id: 'original-id', scope_revision: 0 },
+    ])
+    expect(await targetDb.all('SELECT flow_id, scopes FROM mcp_grants')).toEqual([
+      { flow_id: 'current-flow-id', scopes: 'docs:read' },
+    ])
+    expect((await targetDb.one('SELECT hash FROM sessions'))?.hash).toBe('session-hash')
   } finally {
     await rm(dir, { force: true, recursive: true })
   }

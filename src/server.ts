@@ -23,7 +23,7 @@ export default createServerEntry({
         `User-agent: *\nDisallow: /api/\nDisallow: /account\nDisallow: /admin\nSitemap: ${origin}/sitemap.xml\n`,
         { headers: { 'Content-Type': 'text/plain; charset=utf-8' } },
       )
-    const discovery = documentDiscovery(request, url.pathname, origin)
+    const discovery = await documentDiscovery(request, url.pathname, origin)
     if (discovery) return discovery
     const response = await render(request, options)
     const privateArea = /^\/(?:account|admin)(?:\/|$)/.test(url.pathname)

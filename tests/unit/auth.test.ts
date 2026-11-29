@@ -1,8 +1,5 @@
 import { afterAll, beforeAll, expect, test, vi } from '@lightning-js/lightning'
 import { createHmac } from 'node:crypto'
-import { mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import { decodeJwt, decodeProtectedHeader } from 'jose'
 import nodemailer, { type SendMailOptions } from 'nodemailer'
 import { api } from '../../src/server/api'
@@ -10,14 +7,14 @@ import { registerGithubUser, verifiedEmailUser } from '../../src/server/auth'
 import { hash, opaque } from '../../src/server/http'
 import { newSession } from '../../src/server/session'
 import { store } from '../../src/server/store'
+import { testDatabase } from '../database'
 
 const origin = 'http://localhost:3000'
 const secret = 'a-test-secret-not-used-in-production'
-let dir: string
+let database: Awaited<ReturnType<typeof testDatabase>> | undefined
 
 beforeAll(async () => {
-  dir = await mkdtemp(join(tmpdir(), 'portal-auth-test-'))
-  process.env.SQLITE_PATH = join(dir, 'portal.sqlite')
+  database = await testDatabase()
   process.env.PORTAL_SECRET = secret
   process.env.PORTAL_ORIGIN = origin
   process.env.PORTAL_RUNTIME_MODE = 'test'
@@ -26,10 +23,7 @@ beforeAll(async () => {
   process.env.GITHUB_ORG_ID = '123'
 })
 
-afterAll(async () => {
-  store().close()
-  await rm(dir, { recursive: true, force: true })
-})
+afterAll(async () => database?.[Symbol.asyncDispose]())
 
 function post(path: string, body: object, headers?: HeadersInit) {
   return api(
@@ -85,7 +79,7 @@ test('email delivery errors are private and can be retried; the sent code logs i
     expect(await failed.json()).toEqual({ error: '暂时无法发送邮件，请稍后再试。' })
     expect(log.mock.calls[1]).toEqual(['Portal SMTP send failed:', 'EAUTH (535)'])
     expect(
-      store().prepare('SELECT email FROM email_codes WHERE email=?').get(email),
+      await store().one('SELECT email FROM email_codes WHERE email=$1', [email]),
     ).toBeUndefined()
 
     const sent = await post(path, body)
@@ -128,16 +122,25 @@ test('employee codes are bound to the browser, single-use, and issue a session',
   const proof = createHmac('sha256', secret)
     .update(JSON.stringify([email, browser, code]))
     .digest('hex')
-  store()
-    .prepare('INSERT INTO email_codes VALUES (?, ?, ?, ?, ?, 0)')
-    .run(email, proof, hash(browser), time + 600, time)
+  await store().query('INSERT INTO email_codes VALUES ($1, $2, $3, $4, $5, 0)', [
+    email,
+    proof,
+    hash(browser),
+    time + 600,
+    time,
+  ])
   const path = '/api/auth/email/verify'
   expect((await post(path, { email, code }, { cookie: 'portal_email=other-browser' })).status).toBe(
     400,
   )
   const headers = { cookie: `portal_email=${browser}` }
   expect((await post(path, { email, code: '000000' }, headers)).status).toBe(400)
-  const response = await post(path, { email, code }, headers)
+  const results = await Promise.all([
+    post(path, { email, code }, headers),
+    post(path, { email, code }, headers),
+  ])
+  expect(results.map((result) => result.status).sort()).toEqual([200, 400])
+  const response = results.find((result) => result.status === 200)!
   expect(response.status).toBe(200)
   const session = response.headers.getSetCookie()[0].split(';')[0]
   expect(response.headers.getSetCookie()[0]).toContain('; HttpOnly; SameSite=Lax')
@@ -166,7 +169,7 @@ test('employee codes are bound to the browser, single-use, and issue a session',
     [legacy, `portal_session=${legacy}`],
     [forged.join('.'), fakeSession],
   ]) {
-    store().prepare('INSERT INTO sessions VALUES (?, ?, ?)').run(hash(token), sub!, exp!)
+    await store().query('INSERT INTO sessions VALUES ($1, $2, $3)', [hash(token), sub!, exp!])
     expect((await get('/api/account', cookie)).status).toBe(401)
   }
   expect(
@@ -225,7 +228,7 @@ test('GitHub registers a public visitor only after state, PKCE and verified prim
 
 test('employee linking requires the same active browser session, rejects collisions and keeps the work email', async () => {
   const email = 'link@zixiaolabs.com'
-  const employee = verifiedEmailUser(email)
+  const employee = await verifiedEmailUser(email)
   const original = await newSession(new Request(origin), employee, 'email')
   const session = original.split(';')[0]
   const otherSession = (await newSession(new Request(origin), employee, 'email')).split(';')[0]
@@ -245,7 +248,7 @@ test('employee linking requires the same active browser session, rejects collisi
     return { proof, url: `${callback}?code=abc&state=${authorize.searchParams.get('state')}` }
   }
   let githubId = 2345
-  registerGithubUser('already-linked@example.org', String(githubId))
+  await registerGithubUser('already-linked@example.org', String(githubId))
   const remote = vi.fn(async (url: string) => {
     if (url.endsWith('/access_token')) return Response.json({ access_token: 'mock-access-token' })
     if (url.endsWith('/user')) return Response.json({ id: githubId })

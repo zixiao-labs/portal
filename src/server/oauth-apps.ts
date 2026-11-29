@@ -4,7 +4,7 @@ import { isConfiguredAdmin } from './admin'
 import { isEmployeeEmail } from './auth'
 import { hash, HttpError, json, opaque, readJson } from './http'
 import { activeSession, session } from './session'
-import { store, transaction, type User } from './store'
+import { store, type Database, type User } from './store'
 
 export const clientIdFormat = /^zxa_[A-Za-z0-9_-]{43}$/
 type Actor = Pick<User, 'id' | 'employee' | 'email'>
@@ -64,18 +64,18 @@ export const appScopeUpdate = z.object({ scopes: oauthScopeSet })
 export type RegisteredApp = {
   client_id: string
   client_hash: string
-  owner_id: number
+  owner_id: string
   name: string
   redirect_uris: string
   scopes: string
   scope_revision: number
 }
 
-export function registeredApp(clientId: string) {
+async function registeredApp(db: Database, clientId: string) {
   if (!clientIdFormat.test(clientId)) return
-  return store()
-    .prepare('SELECT * FROM oauth_app_registrations WHERE client_id=?')
-    .get(clientId) as RegisteredApp | undefined
+  return db.one<RegisteredApp>('SELECT * FROM oauth_app_registrations WHERE client_id=$1', [
+    clientId,
+  ])
 }
 
 export function redirectUris(app: RegisteredApp): string[] {
@@ -90,12 +90,13 @@ function canUseScopes(user: Actor, scopes: OAuthScope[]) {
   return scopes.every((scope) => canUseOAuthScope(user, scope))
 }
 
-export function availableApp(clientHash: string) {
-  const app = store()
-    .prepare(`SELECT a.*, u.id, u.email, u.employee FROM oauth_app_registrations a
-    JOIN users u ON u.id=a.owner_id WHERE a.client_hash=?
-      AND NOT EXISTS (SELECT 1 FROM suspended_users WHERE user_id=u.id)`)
-    .get(clientHash) as (RegisteredApp & Actor) | undefined
+export async function availableApp(clientHash: string, db: Database = store()) {
+  const app = await db.one<RegisteredApp & Actor>(
+    `SELECT a.*, u.id, u.email, u.employee FROM oauth_app_registrations a
+    JOIN users u ON u.id=a.owner_id WHERE a.client_hash=$1
+      AND NOT EXISTS (SELECT 1 FROM suspended_users WHERE user_id=u.id)`,
+    [clientHash],
+  )
   if (app && employee(app) && canUseScopes(app, appScopes(app))) return app
 }
 
@@ -123,7 +124,7 @@ function describeApp(app: RegisteredApp, activeTokens = 0): OAuthApp {
 }
 
 // Call mutations inside the caller's transaction after validating its session or bearer.
-export function registerOAuthApp(actor: Actor, input: unknown) {
+export async function registerOAuthApp(db: Database, actor: Actor, input: unknown) {
   requireEmployee(actor)
   const parsed = appRegistration.safeParse(input)
   const legacy = parsed.data?.scope
@@ -136,41 +137,40 @@ export function registerOAuthApp(actor: Actor, input: unknown) {
   const { name, redirectUris: uris } = parsed.data
   const scopes = canonicalScopes(requested)
   if (!canUseScopes(actor, scopes)) throw new HttpError(403, '当前账户不能注册其中的某项权限。')
-  const db = store()
-  if (
-    Number(
-      db
-        .prepare('SELECT count(*) AS total FROM oauth_app_registrations WHERE owner_id=?')
-        .get(actor.id)?.total,
-    ) >= 20
+  const total = await db.one<{ total: number }>(
+    'SELECT count(*)::int AS total FROM oauth_app_registrations WHERE owner_id=$1',
+    [actor.id],
   )
+  if (total!.total >= 20)
     throw new HttpError(409, '已达到 20 个 OAuth 应用的上限，请先取消不再使用的注册。')
   const clientId = `zxa_${opaque()}`
-  const app = db
-    .prepare(`INSERT INTO oauth_app_registrations (client_id, client_hash, owner_id, name, redirect_uris, scopes)
-    VALUES (?, ?, ?, ?, ?, ?) RETURNING *`)
-    .get(
+  const app = await db.one<RegisteredApp>(
+    `INSERT INTO oauth_app_registrations (client_id, client_hash, owner_id, name, redirect_uris, scopes)
+    VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
+    [
       clientId,
       hash(clientId),
       actor.id,
       name,
       JSON.stringify([...new Set(uris)]),
       scopes.join(' '),
-    ) as RegisteredApp
-  return describeApp(app)
+    ],
+  )
+  return describeApp(app!)
 }
 
-export function listOAuthApps(actor: Actor) {
+export async function listOAuthApps(actor: Actor) {
   requireEmployee(actor)
   const time = Math.floor(Date.now() / 1000)
-  const apps = store()
-    .prepare(`SELECT a.*, (
-    SELECT count(*) FROM mcp_grants g JOIN sessions s ON s.hash=g.session_hash
+  const apps = await store().all<RegisteredApp & { active_tokens: number }>(
+    `SELECT a.*, (
+    SELECT count(*)::int FROM mcp_grants g JOIN sessions s ON s.hash=g.session_hash
     WHERE g.client_hash=a.client_hash AND g.credential_hash IS NOT NULL
-      AND g.scopes IS NOT NULL AND g.code_challenge IS NULL AND g.expires>? AND s.expires>?
+      AND g.code_challenge IS NULL AND g.expires>$1 AND s.expires>$1
       AND NOT EXISTS (SELECT 1 FROM suspended_users WHERE user_id=s.user_id)
-  ) AS active_tokens FROM oauth_app_registrations a WHERE a.owner_id=? ORDER BY a.rowid DESC`)
-    .all(time, time, actor.id) as (RegisteredApp & { active_tokens: number })[]
+  ) AS active_tokens FROM oauth_app_registrations a WHERE a.owner_id=$2 ORDER BY a.registration_order DESC`,
+    [time, actor.id],
+  )
   return {
     apps: apps.map((app) =>
       describeApp(app, canUseScopes(actor, appScopes(app)) ? app.active_tokens : 0),
@@ -179,8 +179,13 @@ export function listOAuthApps(actor: Actor) {
   }
 }
 
-export function updateOAuthAppScopes(actor: Actor, clientId: string, input: unknown) {
-  const app = ownedApp(actor, clientId)
+export async function updateOAuthAppScopes(
+  db: Database,
+  actor: Actor,
+  clientId: string,
+  input: unknown,
+) {
+  const app = await ownedApp(db, actor, clientId)
   const parsed = appScopeUpdate.safeParse(input)
   if (!parsed.success) throw new HttpError(400, '请选择至少一项有效权限。')
   const scopes = canonicalScopes(parsed.data.scopes)
@@ -188,35 +193,35 @@ export function updateOAuthAppScopes(actor: Actor, clientId: string, input: unkn
   const scopeText = scopes.join(' ')
   const changed = scopeText !== app.scopes
   if (changed) {
-    const db = store()
-    db.prepare(
-      'UPDATE oauth_app_registrations SET scopes=?, scope_revision=scope_revision+1 WHERE client_id=?',
-    ).run(scopeText, app.client_id)
-    db.prepare('DELETE FROM mcp_grants WHERE client_hash=?').run(app.client_hash)
+    await db.query(
+      'UPDATE oauth_app_registrations SET scopes=$1, scope_revision=scope_revision+1 WHERE client_id=$2',
+      [scopeText, app.client_id],
+    )
+    await db.query('DELETE FROM mcp_grants WHERE client_hash=$1', [app.client_hash])
   }
   return { clientId, scopes, changed }
 }
 
-export function clearOAuthTokens(actor: Actor, clientId: string) {
-  const app = ownedApp(actor, clientId)
-  const result = store()
-    .prepare(`DELETE FROM mcp_grants
-    WHERE client_hash=? AND credential_hash IS NOT NULL AND expires>?`)
-    .run(app.client_hash, Math.floor(Date.now() / 1000))
-  return { clientId, revoked: Number(result.changes) }
+export async function clearOAuthTokens(db: Database, actor: Actor, clientId: string) {
+  const app = await ownedApp(db, actor, clientId)
+  const result = await db.query(
+    `DELETE FROM mcp_grants
+    WHERE client_hash=$1 AND credential_hash IS NOT NULL AND expires>$2`,
+    [app.client_hash, Math.floor(Date.now() / 1000)],
+  )
+  return { clientId, revoked: result.rowCount ?? 0 }
 }
 
-export function unregisterOAuthApp(actor: Actor, clientId: string) {
-  const app = ownedApp(actor, clientId)
-  const db = store()
-  db.prepare('DELETE FROM mcp_grants WHERE client_hash=?').run(app.client_hash)
-  db.prepare('DELETE FROM oauth_app_registrations WHERE client_id=?').run(app.client_id)
+export async function unregisterOAuthApp(db: Database, actor: Actor, clientId: string) {
+  const app = await ownedApp(db, actor, clientId)
+  await db.query('DELETE FROM mcp_grants WHERE client_hash=$1', [app.client_hash])
+  await db.query('DELETE FROM oauth_app_registrations WHERE client_id=$1', [app.client_id])
   return { clientId, removed: true }
 }
 
-function ownedApp(actor: Actor, clientId: string) {
+async function ownedApp(db: Database, actor: Actor, clientId: string) {
   requireEmployee(actor)
-  const app = registeredApp(clientId)
+  const app = await registeredApp(db, clientId)
   if (!app || app.owner_id !== actor.id) throw new HttpError(404, '未找到 OAuth 应用。')
   return app
 }
@@ -225,26 +230,26 @@ export async function oauthAppsApi(request: Request, path: string) {
   const current = await session(request)
   if (!current) throw new HttpError(401, '请先登录。')
   const actor = requireEmployee(current.user)
-  const write = (operation: (user: Actor) => unknown, status = 200) =>
+  const write = async (operation: (db: Database, user: Actor) => Promise<unknown>, status = 200) =>
     json(
-      transaction(store(), () =>
-        operation(requireEmployee(activeSession(current.tokenHash, String(actor.id)))),
+      await store().transaction(async (tx) =>
+        operation(tx, requireEmployee(await activeSession(current.tokenHash, actor.id, tx))),
       ),
       status,
     )
-  if (path === oauthAppsPath && request.method === 'GET') return json(listOAuthApps(actor))
+  if (path === oauthAppsPath && request.method === 'GET') return json(await listOAuthApps(actor))
   if (path === oauthAppsPath && request.method === 'POST') {
     const input = await readJson(request, 4096)
-    return write((user) => registerOAuthApp(user, input), 201)
+    return write((tx, user) => registerOAuthApp(tx, user, input), 201)
   }
   const [clientId, suffix, ...rest] = path.slice(oauthAppsPath.length + 1).split('/')
   if (request.method === 'PATCH' && clientIdFormat.test(clientId) && suffix === undefined) {
     const input = await readJson(request, 4096)
-    return write((user) => updateOAuthAppScopes(user, clientId, input))
+    return write((tx, user) => updateOAuthAppScopes(tx, user, clientId, input))
   }
   if (request.method === 'DELETE' && clientIdFormat.test(clientId) && !rest.length) {
-    if (suffix === 'tokens') return write((user) => clearOAuthTokens(user, clientId))
-    if (suffix === undefined) return write((user) => unregisterOAuthApp(user, clientId))
+    if (suffix === 'tokens') return write((tx, user) => clearOAuthTokens(tx, user, clientId))
+    if (suffix === undefined) return write((tx, user) => unregisterOAuthApp(tx, user, clientId))
   }
   throw new HttpError(404, '未找到接口。')
 }

@@ -1,0 +1,43 @@
+name: zixiao-portal-data-services
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    mem_limit: 384m
+    shm_size: 96m
+    environment:
+      POSTGRES_DB: portal
+      POSTGRES_PASSWORD_FILE: /run/portal-postgres-bootstrap
+      POSTGRES_INITDB_ARGS: --auth-local=peer --auth-host=scram-sha-256
+    command: ['postgres', '-c', 'hba_file=/etc/portal-pg_hba.conf', '-c', 'shared_buffers=64MB', '-c', 'max_connections=30']
+    volumes:
+      - pgdata:/var/lib/postgresql
+      - ./postgres-bootstrap:/run/portal-postgres-bootstrap:ro
+      - ./pg_hba.conf:/etc/portal-pg_hba.conf:ro
+      - ./postgres-init.sql:/docker-entrypoint-initdb.d/10-portal.sql:ro
+    healthcheck:
+      test: ['CMD', 'pg_isready', '-h', '127.0.0.1', '-U', 'portal', '-d', 'portal']
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    networks: [data]
+
+  redis:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    mem_limit: 128m
+    command: ['redis-server', '/etc/portal-redis/redis.conf']
+    volumes:
+      - ./redis:/etc/portal-redis:ro
+    tmpfs: [/data]
+    networks: [data]
+
+# No database ports are published on the host. The Portal container joins
+# this bridge when PORTAL_DATA_NETWORK is set, retaining outbound access.
+networks:
+  data:
+    name: zixiao-portal-backend
+
+volumes:
+  pgdata:
