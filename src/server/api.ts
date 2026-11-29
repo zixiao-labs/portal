@@ -29,7 +29,7 @@ export async function api(request: Request, path: string) {
     if (path === '/api/publish' && method === 'POST') return json(await publish(request))
     if (path === mcpPath) return await mcp(request, origin)
     if (path.startsWith(`${mcpPath}/oauth/`)) return await mcpOAuth(request, path, origin)
-    if (path.startsWith('/api/cli/')) return cliApi(request, path)
+    if (path.startsWith('/api/cli/')) return await cliApi(request, path)
     if (method === 'POST' || method === 'PATCH' || method === 'DELETE') checkOrigin(request, origin)
     if (path === oauthAppsPath || path.startsWith(`${oauthAppsPath}/`))
       return await oauthAppsApi(request, path)
@@ -41,7 +41,7 @@ export async function api(request: Request, path: string) {
     if (path === '/api/auth/email/verify' && method === 'POST')
       return await checkCode(request, await readJson(request, 4096))
     if (path === '/api/auth/logout' && method === 'POST')
-      return json({ ok: true }, 200, [removeSession(request)])
+      return json({ ok: true }, 200, [await removeSession(request)])
 
     if (path === '/api/account' && method === 'GET') {
       const current = await session(request)

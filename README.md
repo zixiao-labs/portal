@@ -21,10 +21,13 @@ npx skills add zixiao-labs/portal --skill portal-mcp --skill portal-docs-publish
 
 ## 本地工具链
 
-需要 Node.js 24 和 pnpm 12.21.0。Nasti 原生构建 TanStack Start；`@tanstack/react-start`、路由生成器、Start 编译器按 Nasti 支持版本锁定，升级时要同时验证开发与服务端产物。SQLite 使用 Node 内置 `node:sqlite`，不需要单独部署数据库。
+需要 Node.js 24、pnpm 12.21.0 和 PostgreSQL。Nasti 原生构建 TanStack Start；`@tanstack/react-start`、路由生成器、Start 编译器按 Nasti 支持版本锁定，升级时要同时验证开发与服务端产物。Redis 缓存公开文档索引、集合和文章，默认 5 分钟过期；不可用时回读 PostgreSQL。会话、验证码、权限和凭据不进入 Redis。
 
 ```sh
 pnpm install --frozen-lockfile
+docker compose up -d --wait      # 本地 PostgreSQL 18 和 Redis 7，只监听回环地址
+cp -n .env.example .env
+pnpm db:setup                    # 仅对空数据库执行一次
 pnpm dev
 # http://localhost:3000/login
 
@@ -32,7 +35,10 @@ pnpm format
 pnpm lint
 pnpm build       # 同时生成 src/routeTree.gen.ts；全新工作树先执行它或 pnpm dev
 pnpm typecheck
-pnpm test
+# 用独立测试数据库；测试自动创建并清理隔离的 schema。
+docker compose exec postgres createdb -U portal portal_test  # 只需执行一次
+TEST_DATABASE_URL=postgresql://portal:portal@127.0.0.1:5432/portal_test \
+  TEST_REDIS_URL=redis://127.0.0.1:6379 pnpm test
 pnpm test:action  # 需要 Python 3；验证发布 Action，不会发送真实请求
 pnpm test:visual # 需要 Docker；在与 CI 相同的 Linux/amd64 容器中构建并运行视觉测试
 ```
@@ -47,7 +53,7 @@ Nasti 2.11 的 Start 热更新暂时关闭；源文件变化后重新加载浏�
 
 **正式入口是 `https://zixiaolabs.com`。** 访问 `/` 会收到 `301` 并进入 `/login`；公开文档仍在 `/docs`。登录、文档的 canonical 和 sitemap 均指向裸域。生产仅允许在紫霄实验室授权域名部署，并拒绝与 `PORTAL_ORIGIN` 不符的 `Host`（HTTP 421）。`pnpm dev` 只用于本机开发。
 
-[Verify portal](.github/workflows/verify.yml) 在 PR 和 `main` 上运行 CI。仅当 `zixiao-labs/portal` 的 `main` 通过检查并主动启用 CD 后，才会构建对应提交的 Docker 镜像并经 SSH 发送给服务器，不需要镜像仓库或 PAT。容器只发布到 `127.0.0.1:3000`。部署检查 `/login` 和读取 SQLite 的 `/sitemap.xml`，新容器未就绪会恢复旧容器，但不回退数据库。公网 HTTPS 单独检查，证书或代理故障不会触发应用回滚。
+[Verify portal](.github/workflows/verify.yml) 在 PR 和 `main` 上运行 CI。仅当 `zixiao-labs/portal` 的 `main` 通过检查并主动启用 CD 后，才会构建对应提交的 Docker 镜像并经 SSH 发送给服务器，不需要镜像仓库或 PAT。容器只发布到 `127.0.0.1:3000`。部署检查 `/login` 和读取 PostgreSQL 的 `/sitemap.xml`。日常部署失败会恢复上一版 PostgreSQL 容器，但不会回退数据库。首次 SQLite 切换必须先在维护窗口通过阿里云 Workbench 备份，见[切换手册](deploy/database-cutover.md)；切换后失败不会自动重启 SQLite 旧版。公网 HTTPS 单独检查，证书或代理故障不会触发应用回滚。
 
 ### 从 Delta 自助上线
 
@@ -79,25 +85,23 @@ Nasti 2.11 的 Start 热更新暂时关闭；源文件变化后重新加载浏�
 | `DEPLOY_SSH_KEY` | 专用 SSH 私钥全文；无人值守部署使用无口令密钥 |
 | `DEPLOY_SSH_KNOWN_HOSTS` | 从服务器控制台核实的 SSH 主机公钥行，格式 `主机名 ssh-ed25519 公钥内容`；公钥可从 `/etc/ssh/ssh_host_ed25519_key.pub` 读取。主机名须与 SSH 连接目标一致，非 22 端口用 `[主机名]:端口` |
 | `PORTAL_SECRET` | `openssl rand -hex 32` 生成。已有部署沿用原值，不要每次发版都更换 |
+| `DATABASE_URL` | Portal 容器能访问的私网 PostgreSQL 连接 URL。远程连接使用 `sslmode=verify-full`，并配置可验证的服务端证书 |
+| `REDIS_URL` | Portal 容器能访问的私网 Redis 连接 URL。远程连接使用 `rediss://` 和专用 ACL 用户 |
 | `PORTAL_GITHUB_CLIENT_ID`、`PORTAL_GITHUB_CLIENT_SECRET` | 下文 OAuth App 的 Client ID 和 Client Secret |
 | `PORTAL_GITHUB_ORG_ID` | `gh api orgs/zixiao-labs --jq .id` 返回的数字组织 ID |
 | `PORTAL_ADMIN_EMAILS` | 启用后台时新增。填获授权的 `@zixiaolabs.com` 工作邮箱，多个用逗号分隔；留空禁用后台，不影响门户和已授权仓库 |
 | `SMTP_USER` | SMTP 登录用户名，阿里企业邮箱填完整邮箱地址 |
 | `SMTP_PASSWORD` | SMTP 客户端安全密码原文，无需 URL 编码或额外加引号 |
 
+如果 PostgreSQL 和 Redis 安装在同一台轻量服务器上，使用[同机数据服务手册](deploy/production-data.md)中的容器内连接地址，并在 `production` 环境配置 `PORTAL_DATA_NETWORK=zixiao-portal-backend`。异机部署不需要此变量。
+
 默认通过 `portal-deploy@zixiaolabs.com:22` 连接。需要变更时，在 `production` 环境的 **Variables** 设置 `DEPLOY_USER`、`DEPLOY_HOST`（DNS 名或 IPv4）、`DEPLOY_PORT`。ARM64（`aarch64`）服务器需要在 **仓库级 Actions Variables** 设置 `PORTAL_DEPLOY_ARCH=arm64`；`x86_64` 无需设置。准备就绪后，在同一仓库级位置设置 `PORTAL_DEPLOY_ENABLED=true`，然后在 Actions → **Verify portal** 选择 `main` 手动运行，或等下一次推送到 `main`。运行时凭证经 SSH 传入，不需要预先创建服务器 `.env` 文件；服务器上拥有 Docker 权限的用户仍可读取运行时环境。
 
 JWT 沿用 `PORTAL_SECRET` 派生签名密钥，GitHub 绑定沿用现有 OAuth App 及回调地址；文档发布也不需要新建 Secret。镜像的 SSH 发布与文档的 OIDC 发布是两条链路，保留现有 SSH、OAuth 和 SMTP 配置。
 
-第三方 OAuth 复用现有 `PORTAL_SECRET`，不需要额外配置 GitHub OAuth App 或 Secret。启动时自动创建应用注册和授权相关表，不改变已有仓库发布授权。旧的匿名动态注册和相应 Token 不再有效，请从个人中心重新注册并替换客户端的 Client ID。
+第三方 OAuth 复用现有 `PORTAL_SECRET`，不需要额外配置 GitHub OAuth App 或 Secret。生产应用不在启动时创建或导入数据库。新环境先在空库运行 `node scripts/db.mjs setup`（也可在发布镜像内执行）；已有 SQLite 环境不要先建表，按[切换手册](deploy/database-cutover.md)导入。
 
-上线后检查 `curl -I http://zixiaolabs.com/`（跳转 HTTPS）、`curl -i https://zixiaolabs.com/`（`301` 到 `/login`）、`https://zixiaolabs.com/sitemap.xml`，并实测 GitHub 登录、邮箱验证码与文档发布。SQLite 保存在 `zixiao-portal-data` 命名卷；请定期做 SQLite `.backup` 或停机备份，不要删卷或只拷贝活动数据库主文件。若已有部署使用其他位置的数据库，**先备份并迁移到该卷，再启用 CD**。单实例替换会有短暂中断；若主机宕机等中断留下 `zixiao-portal-previous`，先用 `docker ps -a` 确认当前容器状态，恢复或清理旧容器后再发布。定期检查磁盘并清理不再使用的旧镜像。
-
-#### 从旧版升级
-
-1. 切换前备份 `zixiao-portal-data` 中的 SQLite。仍使用 `/data/portal.sqlite`；启动只新增 GitHub 授权流程、显式绑定、停用用户和发布授权表及索引。不删改已有账号、关联、文档和旧 Token 记录，不需要手工 SQL 或重建卷。
-2. 保持原 `PORTAL_SECRET`。旧的不透明会话 Cookie 不再接受，已登录用户需要重新登录一次。旧版可读取同一数据卷，但不识别新 JWT、纯 OIDC 工作流或新版停用记录；若必须回滚，先从工作邮箱和 GitHub 侧阻止已停用账号重新登录。回滚应用不会回退数据库。
-3. 设置 `PORTAL_ADMIN_EMAILS` 后部署门户，用工作邮箱登录后台为原计划发布的仓库逐一授权。发布授权初始为空：不会从历史 Token 自动推断对外发布权限，也不再读取 `PORTAL_PUBLISH_REPOSITORY_IDS`。切换各内容仓库的新工作流，从 `main` 试发成功后再移除旧 `PORTAL_PUBLISH_TOKEN` Secret。已有文档在切换期间仍可访问。
+上线后检查 `curl -I http://zixiaolabs.com/`（跳转 HTTPS）、`curl -i https://zixiaolabs.com/`（`301` 到 `/login`）、`https://zixiaolabs.com/sitemap.xml`，并实测 GitHub 登录、邮箱验证码与文档发布。配置 PostgreSQL 定期备份并演练恢复；Redis 不是数据源，不需要用它恢复文档。若中断留下 `zixiao-portal-previous`，先用 `docker ps -a` 确认状态，再按切换手册恢复。定期检查磁盘并清理不再使用的旧镜像。
 
 ### GitHub OAuth App
 
@@ -141,4 +145,4 @@ JWT 沿用 `PORTAL_SECRET` 派生签名密钥，GitHub 绑定沿用现有 OAuth 
 - 只收集 Git 跟踪的 `docs/` 下常规 `.md`、`.mdx`、`.html` 文件。路径各段使用小写英数字、`_`、`-`，首字符必须是英数字；`docs/guides/start.md` 发布为 `/docs/<repo>/guides/start`。同一路径不能同时存在不同扩展名。页面标题取第一条一级标题，摘要取首段。
 - 根目录 `.docsignore` 使用 gitignore 语法，例如 `/docs/drafts/`；标准 `.gitignore` 也会生效，两套规则独立计算，任一排除的文件都不会上传。不要用忽略规则替代内容审查：所有上传文档都可公开访问，即使来源是私有仓库。
 - MD 支持 GFM；HTML 会净化；MDX 支持 Markdown 和无属性的静态标签（如 `details`、`summary`、`kbd`、`mark`），拒绝自定义组件、表达式和 `import`/`export`。不会执行上传代码，也不代理资源；脚本、嵌入和图片不显示。文间链接用实际文档 URL，例如 `/docs/my-repo/guides/start`，不要链接源 `.md` 文件。
-- 每次发布是该仓库完整快照，SQLite 在一次事务内仅替换该仓库文档；从快照移除一篇即下线。每次 1–250 篇，JSON ≤ 2 MiB，单篇 ≤ 120,000 个 UTF-16 代码单元。误发布时先从内容仓库移除并重发；若需清空整个集合或迁移已发布仓库名称，请由管理员备份后维护数据库。撤销授权只会停止未来发布，不会下线已发布内容。
+- 每次发布是该仓库完整快照，PostgreSQL 在一次事务内替换该仓库文档并更新缓存版本；从快照移除一篇即下线。每次 1–250 篇，JSON ≤ 2 MiB，单篇 ≤ 120,000 个 UTF-16 代码单元。误发布时先从内容仓库移除并重发；若需清空整个集合或迁移已发布仓库名称，请由管理员备份后维护数据库并更新缓存版本。撤销授权只会停止未来发布，不会下线已发布内容。

@@ -26,7 +26,7 @@ import {
   requiresWorkEmail,
 } from './oauth-apps'
 import { activeSession, session } from './session'
-import { store, transaction } from './store'
+import { store, type Database, type User } from './store'
 
 export const mcpPath = '/api/mcp'
 const oauthPath = `${mcpPath}/oauth`
@@ -160,7 +160,7 @@ async function authorize(request: Request, origin: string) {
   const params = new URL(request.url).searchParams
   const clientId = one(params, 'client_id') ?? ''
   const redirectUri = one(params, 'redirect_uri') ?? ''
-  const app = clientIdFormat.test(clientId) ? availableApp(hash(clientId)) : undefined
+  const app = clientIdFormat.test(clientId) ? await availableApp(hash(clientId)) : undefined
   if (!app || !redirectUris(app).includes(redirectUri)) throw invalidRequest()
 
   const state = one(params, 'state')
@@ -236,15 +236,15 @@ async function consent(request: Request, origin: string) {
   if (!parsed.success) throw new HttpError(400, '授权请求已过期。请返回客户端重新连接。')
   const pending = parsed.data
   const scopes = pending.scopes
-  const pendingApp = () => {
-    const app = availableApp(pending.client_hash)
+  const pendingApp = async (db?: Database) => {
+    const app = await availableApp(pending.client_hash, db)
     if (!app) throw new HttpError(403, '此 OAuth 应用已不可用。')
     if (app.scope_revision !== pending.scope_revision)
       throw new HttpError(409, '应用权限已更改。请返回客户端重新发起授权。')
     return app
   }
   const current = await session(request)
-  const app = pendingApp()
+  const app = await pendingApp()
   const emailRequired = requiresWorkEmail(scopes)
   if (current && !canAuthorizeApp(current.user, app, scopes))
     throw new HttpError(403, '当前账户不能授权此应用。')
@@ -268,34 +268,37 @@ async function consent(request: Request, origin: string) {
   if (one(form, 'id') !== consentId || (decision !== 'approve' && decision !== 'deny'))
     throw new HttpError(400, '授权请求已更改。请返回 MCP 客户端重新连接。')
 
-  const db = store()
   const code = decision === 'approve' ? opaque() : undefined
-  transaction(db, () => {
-    const registered = pendingApp()
-    const user = activeSession(current.tokenHash, String(current.user.id))
+  await store().transaction(async (tx) => {
+    const registered = await pendingApp(tx)
+    const user = await activeSession(current.tokenHash, current.user.id, tx)
     if (!user || !canAuthorizeApp(user, registered, scopes))
       throw new HttpError(403, '授权会话已失效。')
     const time = now()
     if (pending.exp <= time) throw new HttpError(400, '授权请求已过期。')
-    db.prepare('DELETE FROM oauth_consumed_flows WHERE expires<=?').run(time)
-    const consumed = db
-      .prepare('INSERT OR IGNORE INTO oauth_consumed_flows VALUES (?, ?)')
-      .run(pending.jti, pending.exp)
-    if (!consumed.changes) throw new HttpError(409, '授权请求已处理。')
+    await tx.query('DELETE FROM oauth_consumed_flows WHERE expires<=$1', [time])
+    const consumed = await tx.query(
+      'INSERT INTO oauth_consumed_flows VALUES ($1, $2) ON CONFLICT DO NOTHING',
+      [pending.jti, pending.exp],
+    )
+    if (!consumed.rowCount) throw new HttpError(409, '授权请求已处理。')
     if (!code) return
-    db.prepare('DELETE FROM mcp_grants WHERE expires<=?').run(time)
-    db.prepare(`INSERT INTO mcp_grants
+    await tx.query('DELETE FROM mcp_grants WHERE expires<=$1', [time])
+    await tx.query(
+      `INSERT INTO mcp_grants
       (flow_id, credential_hash, session_hash, client_hash, resource, redirect_uri, code_challenge, expires, scopes)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
-      pending.jti,
-      credentialHash('code', code),
-      current.tokenHash,
-      pending.client_hash,
-      origin + mcpPath,
-      pending.redirect_uri,
-      pending.code_challenge,
-      pending.exp,
-      scopes.join(' '),
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+      [
+        pending.jti,
+        credentialHash('code', code),
+        current.tokenHash,
+        pending.client_hash,
+        origin + mcpPath,
+        pending.redirect_uri,
+        pending.code_challenge,
+        pending.exp,
+        scopes.join(' '),
+      ],
     )
   })
   const redirect = new URL(pending.redirect_uri)
@@ -318,45 +321,38 @@ async function exchange(request: Request, origin: string) {
     !proofFormat.test(code) ||
     !verifierFormat.test(verifier) ||
     !clientIdFormat.test(clientId) ||
-    !redirect
+    !redirect ||
+    redirect.includes('\0')
   )
     throw invalidGrant()
 
-  const db = store()
-  return transaction(db, () => {
+  return store().transaction(async (tx) => {
     const time = now()
-    const app = availableApp(hash(clientId))
+    const app = await availableApp(hash(clientId), tx)
     if (!app) throw invalidGrant()
-    const grant = db
-      .prepare(`SELECT g.flow_id, g.scopes, s.expires AS session_expires, u.id, u.email, u.employee
+    const grant = await tx.one<
+      Pick<User, 'id' | 'email' | 'employee'> & {
+        flow_id: string
+        scopes: string
+        session_expires: string
+      }
+    >(
+      `SELECT g.flow_id, g.scopes, s.expires AS session_expires, u.id, u.email, u.employee
       FROM mcp_grants g JOIN sessions s ON s.hash=g.session_hash JOIN users u ON u.id=s.user_id
-      WHERE g.credential_hash=? AND g.client_hash=? AND g.resource=? AND g.redirect_uri=?
-        AND g.code_challenge=? AND g.expires>? AND s.expires>?
-        AND NOT EXISTS (SELECT 1 FROM suspended_users WHERE user_id=u.id)`)
-      .get(
-        credentialHash('code', code),
-        app.client_hash,
-        resource,
-        redirect,
-        hash(verifier),
-        time,
-        time,
-      ) as
-      | {
-          flow_id: string
-          scopes: string | null
-          session_expires: number
-          id: number
-          email: string
-          employee: number
-        }
-      | undefined
+      WHERE g.credential_hash=$1 AND g.client_hash=$2 AND g.resource=$3 AND g.redirect_uri=$4
+        AND g.code_challenge=$5 AND g.expires>$6 AND s.expires>$6
+        AND NOT EXISTS (SELECT 1 FROM suspended_users WHERE user_id=u.id)`,
+      [credentialHash('code', code), app.client_hash, resource, redirect, hash(verifier), time],
+    )
     const scopes = grant?.scopes && parseOAuthScopes(grant.scopes)
     if (!grant || !scopes || !canAuthorizeApp(grant, app, scopes)) throw invalidGrant()
     const token = `zxm_${opaque()}`
-    const expires = Math.min(time + tokenAge, grant.session_expires)
-    db.prepare(`UPDATE mcp_grants SET credential_hash=?, code_challenge=NULL, expires=?
-      WHERE flow_id=?`).run(credentialHash('token', token), expires, grant.flow_id)
+    const expires = Math.min(time + tokenAge, Number(grant.session_expires))
+    await tx.query(
+      `UPDATE mcp_grants SET credential_hash=$1, code_challenge=NULL, expires=$2
+      WHERE flow_id=$3`,
+      [credentialHash('token', token), expires, grant.flow_id],
+    )
     return json({
       access_token: token,
       token_type: 'Bearer',
@@ -372,27 +368,31 @@ async function revoke(request: Request, origin: string) {
   const clientId = one(form, 'client_id') ?? ''
   if (!token || !clientId) throw invalidRequest()
   if (tokenFormat.test(token)) {
-    store()
-      .prepare(`DELETE FROM mcp_grants
-      WHERE credential_hash=? AND client_hash=? AND resource=? AND code_challenge IS NULL`)
-      .run(credentialHash('token', token), hash(clientId), origin + mcpPath)
+    await store().transaction((tx) =>
+      tx.query(
+        `DELETE FROM mcp_grants
+      WHERE credential_hash=$1 AND client_hash=$2 AND resource=$3 AND code_challenge IS NULL`,
+        [credentialHash('token', token), hash(clientId), origin + mcpPath],
+      ),
+    )
   }
   return new Response(null, { headers: authHeaders() })
 }
 
-export function mcpAccess(token: string, resource: string) {
+export async function mcpAccess(token: string, resource: string, db: Database = store()) {
   if (!tokenFormat.test(token)) return
   const time = now()
-  const grant = store()
-    .prepare(`SELECT g.client_hash, g.scopes, u.id, u.email, u.employee
+  const grant = await db.one<
+    Pick<User, 'id' | 'email' | 'employee'> & { client_hash: string; scopes: string }
+  >(
+    `SELECT g.client_hash, g.scopes, u.id, u.email, u.employee
     FROM mcp_grants g JOIN sessions s ON s.hash=g.session_hash JOIN users u ON u.id=s.user_id
-    WHERE g.credential_hash=? AND g.resource=? AND g.code_challenge IS NULL
-      AND g.expires>? AND s.expires>?
-      AND NOT EXISTS (SELECT 1 FROM suspended_users WHERE user_id=u.id)`)
-    .get(credentialHash('token', token), resource, time, time) as
-    | { client_hash: string; scopes: string | null; id: number; email: string; employee: number }
-    | undefined
-  const app = grant && availableApp(grant.client_hash)
+    WHERE g.credential_hash=$1 AND g.resource=$2 AND g.code_challenge IS NULL
+      AND g.expires>$3 AND s.expires>$3
+      AND NOT EXISTS (SELECT 1 FROM suspended_users WHERE user_id=u.id)`,
+    [credentialHash('token', token), resource, time],
+  )
+  const app = grant && (await availableApp(grant.client_hash, db))
   const scopes = grant?.scopes && parseOAuthScopes(grant.scopes)
   if (grant && app && scopes && canAuthorizeApp(grant, app, scopes)) return { user: grant, scopes }
 }

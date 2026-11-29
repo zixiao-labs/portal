@@ -2,7 +2,7 @@ import { createHmac } from 'node:crypto'
 import { jwtVerify, SignJWT } from 'jose'
 import { config } from './config'
 import { cookie, cookieName, hash, HttpError, opaque, setCookie } from './http'
-import { store, transaction, type User } from './store'
+import { store, validUserId, type Database, type User } from './store'
 
 const age = 7 * 86400
 const algorithm = 'HS256'
@@ -15,12 +15,13 @@ function sessionCookie(request: Request, origin: string) {
   return cookie(request, cookieName(origin, 'session'))
 }
 
-export function activeSession(tokenHash: string, userId: string) {
-  return store()
-    .prepare(`SELECT users.* FROM users JOIN sessions ON sessions.user_id=users.id
-      WHERE sessions.hash=? AND sessions.expires>? AND users.id=?
-        AND NOT EXISTS (SELECT 1 FROM suspended_users WHERE user_id=users.id)`)
-    .get(tokenHash, now(), userId) as User | undefined
+export function activeSession(tokenHash: string, userId: string, db: Database = store()) {
+  return db.one<User>(
+    `SELECT users.* FROM users JOIN sessions ON sessions.user_id=users.id
+      WHERE sessions.hash=$1 AND sessions.expires>$2 AND users.id=$3
+        AND NOT EXISTS (SELECT 1 FROM suspended_users WHERE user_id=users.id)`,
+    [tokenHash, now(), userId],
+  )
 }
 
 export async function session(request: Request) {
@@ -43,16 +44,17 @@ export async function session(request: Request) {
   } catch {
     return
   }
-  if (!subject || !/^[1-9]\d*$/.test(subject)) return
+  if (!subject || !validUserId(subject)) return
   const tokenHash = hash(token)
-  const user = activeSession(tokenHash, subject)
+  const user = await activeSession(tokenHash, subject)
   if (user) return { tokenHash, user, byEmail }
 }
 
-export function removeSession(request: Request) {
+export async function removeSession(request: Request) {
   const { origin } = config()
   const token = sessionCookie(request, origin)
-  if (token) store().prepare('DELETE FROM sessions WHERE hash=?').run(hash(token))
+  if (token)
+    await store().transaction((tx) => tx.query('DELETE FROM sessions WHERE hash=$1', [hash(token)]))
   return setCookie(origin, cookieName(origin, 'session'), '', 0)
 }
 
@@ -70,14 +72,13 @@ export async function newSession(request: Request, user: User, method: 'email' |
     .setExpirationTime(expires)
     .sign(signingKey(secret))
 
-  const db = store()
-  transaction(db, () => {
-    if (db.prepare('SELECT 1 FROM suspended_users WHERE user_id=?').get(user.id))
+  await store().transaction(async (tx) => {
+    if (await tx.one('SELECT 1 FROM suspended_users WHERE user_id=$1', [user.id]))
       throw new HttpError(403, '此账户已停用，请联系管理员。')
     const previous = sessionCookie(request, origin)
-    if (previous) db.prepare('DELETE FROM sessions WHERE hash=?').run(hash(previous))
-    db.prepare('DELETE FROM sessions WHERE expires <= ?').run(time)
-    db.prepare('INSERT INTO sessions VALUES (?, ?, ?)').run(hash(token), user.id, expires)
+    if (previous) await tx.query('DELETE FROM sessions WHERE hash=$1', [hash(previous)])
+    await tx.query('DELETE FROM sessions WHERE expires <= $1', [time])
+    await tx.query('INSERT INTO sessions VALUES ($1, $2, $3)', [hash(token), user.id, expires])
   })
   return setCookie(origin, cookieName(origin, 'session'), token, age)
 }

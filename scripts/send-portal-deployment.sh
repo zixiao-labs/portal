@@ -18,14 +18,14 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 mkdir "$work/bundle"
 required=(PORTAL_SECRET GITHUB_CLIENT_ID GITHUB_CLIENT_SECRET GITHUB_ORG_ID
-  SMTP_HOST SMTP_USER SMTP_PASSWORD)
+  SMTP_HOST SMTP_USER SMTP_PASSWORD DATABASE_URL REDIS_URL)
 for key in "${required[@]}"; do
   if [[ -z ${!key:-} ]]; then
     printf 'Missing %s.\n' "$key" >&2
     exit 1
   fi
 done
-for key in "${required[@]}" PORTAL_ADMIN_EMAILS SMTP_PORT SMTP_TLS_MODE SMTP_FROM SMTP_FROM_NAME; do
+for key in "${required[@]}" PORTAL_DATA_NETWORK PORTAL_ADMIN_EMAILS SMTP_PORT SMTP_TLS_MODE SMTP_FROM SMTP_FROM_NAME; do
   value=${!key:-}
   if [[ $value == *$'\n'* || $value == *$'\r'* ]]; then
     printf '%s must be a single-line value.\n' "$key" >&2

@@ -7,16 +7,16 @@ export const documentIndex = createServerFn({ method: 'GET' }).handler(() => lis
 
 export const documentCollection = createServerFn({ method: 'GET' })
   .validator(validateCollectionName)
-  .handler(({ data }) => {
-    const collection = findCollection(data)
+  .handler(async ({ data }) => {
+    const collection = await findCollection(data)
     if (!collection) throw notFound()
     return collection
   })
 
 export const documentPage = createServerFn({ method: 'GET' })
   .validator(validateDocumentKey)
-  .handler(({ data }) => {
-    const page = findDocument(data.collection, data.slug)
+  .handler(async ({ data }) => {
+    const page = await findDocument(data.collection, data.slug)
     if (!page) throw notFound()
     return page
   })

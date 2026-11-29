@@ -9,13 +9,13 @@ COPY . .
 RUN pnpm build
 
 FROM base AS production
-ENV NODE_ENV=production BIND_HOST=0.0.0.0 SQLITE_PATH=/data/portal.sqlite
+ENV NODE_ENV=production BIND_HOST=0.0.0.0
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
-RUN pnpm install --prod --frozen-lockfile && mkdir -p /data && chown node:node /data
+RUN pnpm install --prod --frozen-lockfile
 COPY --from=build --chown=node:node /app/dist ./dist
-COPY --chown=node:node scripts/start.mjs scripts/http.mjs scripts/check-smtp.mjs ./scripts/
+COPY --chown=node:node scripts/start.mjs scripts/http.mjs scripts/check-smtp.mjs scripts/db.mjs scripts/import-sqlite.mjs ./scripts/
 COPY --chown=node:node src/deployment.mjs ./src/
-COPY --chown=node:node src/server/smtp.mjs ./src/server/
+COPY --chown=node:node src/server/smtp.mjs src/server/database.mjs ./src/server/
 COPY License .
 USER node
 EXPOSE 3000

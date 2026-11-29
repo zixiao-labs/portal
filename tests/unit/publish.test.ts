@@ -1,9 +1,12 @@
 import { expect, test, vi } from '@lightning-js/lightning'
 import { exportJWK, generateKeyPair, SignJWT, type JWTPayload } from 'jose'
 import { api } from '../../src/server/api'
-import { findDocument, store } from '../../src/server/store'
+import { findDocument } from '../../src/server/store'
+import { testDatabase } from '../database'
 
 test('publish accepts only a short-lived, signed GitHub OIDC bearer for an allowlisted repository', async () => {
+  await using database = await testDatabase()
+  const { db } = database
   const origin = 'http://localhost:3000'
   const issuer = 'https://token.actions.githubusercontent.com'
   const path = '/api/publish'
@@ -20,7 +23,6 @@ test('publish accepts only a short-lived, signed GitHub OIDC bearer for an allow
   vi.stubEnv('PORTAL_RUNTIME_MODE', 'test')
   vi.stubEnv('PORTAL_ORIGIN', origin)
   vi.stubEnv('GITHUB_ORG_ID', '11')
-  vi.stubEnv('SQLITE_PATH', ':memory:')
   const time = Math.floor(Date.now() / 1000)
   const payload = {
     iss: issuer,
@@ -60,10 +62,12 @@ test('publish accepts only a short-lived, signed GitHub OIDC bearer for an allow
   try {
     const good = await jwt()
     expect((await send(good)).status).toBe(403)
-    const db = store()
-    const add = db.prepare('INSERT INTO publish_repositories VALUES (?, ?)')
-    add.run('33', 'zixiao-labs/project')
-    add.run('44', 'zixiao-labs/other')
+    await db.query('INSERT INTO publish_repositories VALUES ($1, $2), ($3, $4)', [
+      '33',
+      'zixiao-labs/project',
+      '44',
+      'zixiao-labs/other',
+    ])
     expect((await send(`zxp_${'a'.repeat(43)}`, { 'X-GitHub-Actions-OIDC': good })).status).toBe(
       401,
     )
@@ -73,7 +77,7 @@ test('publish accepts only a short-lived, signed GitHub OIDC bearer for an allow
     expect((await send(await jwt({ iat: time - 361 }))).status).toBe(403)
     expect((await send(await jwt({ repository_id: '44' }))).status).toBe(403)
     expect((await send(await jwt({}, other.privateKey))).status).toBe(403)
-    expect(findDocument('project', 'start')).toBeUndefined()
+    expect(await findDocument('project', 'start')).toBeUndefined()
     const published = await send(good)
     expect(published.status).toBe(200)
     expect(await published.json()).toEqual({
@@ -82,7 +86,7 @@ test('publish accepts only a short-lived, signed GitHub OIDC bearer for an allow
       url: `${origin}/docs/project`,
       llmsTxt: `${origin}/docs/project/llms.txt`,
     })
-    expect(findDocument('project', 'start')?.title).toBe('Start')
+    expect((await findDocument('project', 'start'))?.title).toBe('Start')
     expect((await send(good)).status).toBe(409)
     const otherRepo = {
       repository_id: '44',
@@ -91,14 +95,13 @@ test('publish accepts only a short-lived, signed GitHub OIDC bearer for an allow
       jti: 'second-repo-run',
     }
     expect((await send(await jwt(otherRepo))).status).toBe(200)
-    expect(findDocument('other', 'start')?.title).toBe('Start')
-    db.prepare('DELETE FROM publish_repositories WHERE id=?').run('33')
+    expect((await findDocument('other', 'start'))?.title).toBe('Start')
+    await db.query('DELETE FROM publish_repositories WHERE id=$1', ['33'])
     expect((await send(await jwt({ jti: 'revoked-repo' }))).status).toBe(403)
-    expect(findDocument('project', 'start')?.title).toBe('Start')
+    expect((await findDocument('project', 'start'))?.title).toBe('Start')
     expect((await send(await jwt({ ...otherRepo, jti: 'still-authorized' }))).status).toBe(200)
     expect(fetchKeys).toHaveBeenCalledTimes(1)
   } finally {
-    store().close()
     vi.unstubAllGlobals()
     vi.unstubAllEnvs()
   }

@@ -2,8 +2,14 @@ import { expect, test } from '@lightning-js/lightning'
 import { acceptsHost, adminEmails, deploymentOrigin } from '../../src/deployment.mjs'
 import { employeeLoginEmail, registerGithubUser, verifiedEmailUser } from '../../src/server/auth'
 import { actionsClaims, renderArticle, replaceCollection } from '../../src/server/publish'
-import { findCollection, findDocument, listDocuments, openStore } from '../../src/server/store'
+import {
+  findCollection,
+  findDocument,
+  listDocuments,
+  searchDocuments,
+} from '../../src/server/store'
 import { readJson } from '../../src/server/http'
+import { testDatabase } from '../database'
 
 test('production requires the exact HTTPS deployment host; local development is loopback only', () => {
   expect(deploymentOrigin('https://portal.zixiaolabs.com', true)).toBe(
@@ -24,19 +30,20 @@ test('production requires the exact HTTPS deployment host; local development is 
   expect(acceptsHost('portal.zixiaolabs.com', 'https://portal.zixiaolabs.com')).toBe(true)
 })
 
-test('public GitHub profiles are visitors; only the exact verified work domain creates employees', () => {
-  using db = openStore(':memory:')
-  expect(registerGithubUser('reader@example.org', '100', db).employee).toBe(0)
-  expect(registerGithubUser('reader@sub.zixiaolabs.com', '101', db).employee).toBe(0)
-  expect(registerGithubUser('new@zixiaolabs.com', '102', db).employee).toBe(1)
-  const employee = verifiedEmailUser(employeeLoginEmail(' Member@ZIXIAOLABS.com '), db)
+test('public GitHub profiles are visitors; only the exact verified work domain creates employees', async () => {
+  await using database = await testDatabase()
+  const { db } = database
+  expect((await registerGithubUser('reader@example.org', '100', db)).employee).toBe(0)
+  expect((await registerGithubUser('reader@sub.zixiaolabs.com', '101', db)).employee).toBe(0)
+  expect((await registerGithubUser('new@zixiaolabs.com', '102', db)).employee).toBe(1)
+  const employee = await verifiedEmailUser(employeeLoginEmail(' Member@ZIXIAOLABS.com '), db)
   expect(employee.employee).toBe(1)
   expect(() => employeeLoginEmail('reader@example.org')).toThrow()
   expect(() => employeeLoginEmail('reader@zixiaolabs.com.example.org')).toThrow()
-  expect(() => registerGithubUser(employee.email, '103', db)).toThrow()
-  expect(() => registerGithubUser('changed@example.org', '100', db)).toThrow()
-  db.prepare('UPDATE users SET employee=0 WHERE id=?').run(employee.id)
-  expect(verifiedEmailUser(employee.email, db).employee).toBe(0)
+  await expect(registerGithubUser(employee.email, '103', db)).rejects.toThrow()
+  await expect(registerGithubUser('changed@example.org', '100', db)).rejects.toThrow()
+  await db.query('UPDATE users SET employee=0 WHERE id=$1', [employee.id])
+  expect((await verifiedEmailUser(employee.email, db)).employee).toBe(0)
 })
 
 test('admin bootstrap is opt-in and only accepts explicit employee mailboxes', () => {
@@ -108,38 +115,44 @@ test('only the configured organization, workflow, repository, branch and environ
 })
 
 test('publishing replaces one collection atomically and refuses replays, expired identities and repository collisions', async () => {
-  using db = openStore(':memory:')
+  await using database = await testDatabase()
+  const { db } = database
   const key = actionsClaims(workflow, '11')
   const page = await renderArticle('first.md', '# First\n\nRead me.')
   const next = await renderArticle('next.html', '<h1>Next</h1><p>Read this instead.</p>')
-  const grant = db.prepare('INSERT INTO publish_repositories VALUES (?, ?)')
-  const revoke = db.prepare('DELETE FROM publish_repositories WHERE id=?')
-  grant.run(key.repositoryId, key.repository)
-  expect(findCollection('project', db)).toBeUndefined()
-  replaceCollection(key, [page], db)
-  expect(findDocument('project', 'first', db)?.title).toBe('First')
-  expect(() => replaceCollection(key, [next], db)).toThrow()
+  const grant = (id: string, repository: string) =>
+    db.query('INSERT INTO publish_repositories VALUES ($1, $2)', [id, repository])
+  const revoke = (id: string) => db.query('DELETE FROM publish_repositories WHERE id=$1', [id])
+  await grant(key.repositoryId, key.repository)
+  expect(await findCollection('project', db)).toBeUndefined()
+  await replaceCollection(key, [page], db)
+  expect((await findDocument('project', 'first', db))?.title).toBe('First')
+  // Bound data preserves literal punctuation instead of interpreting SQL or wildcard syntax.
+  expect(await searchDocuments("'\\%_", 'project', 0, db)).toEqual([])
+  await expect(replaceCollection(key, [next], db)).rejects.toThrow()
   const newKey = { ...key, jwtId: 'run-2' }
-  expect(() => replaceCollection(newKey, [next, next], db)).toThrow()
-  expect(() => replaceCollection({ ...newKey, expires: 1 }, [next], db)).toThrow()
-  revoke.run(key.repositoryId)
-  expect(() => replaceCollection(newKey, [next], db)).toThrow('没有文档发布权限')
-  grant.run('44', key.repository)
-  expect(() => replaceCollection({ ...newKey, repositoryId: '44' }, [next], db)).toThrow(
+  await expect(replaceCollection(newKey, [next, next], db)).rejects.toThrow()
+  await expect(replaceCollection({ ...newKey, expires: 1 }, [next], db)).rejects.toThrow()
+  await revoke(key.repositoryId)
+  await expect(replaceCollection(newKey, [next], db)).rejects.toThrow('没有文档发布权限')
+  await grant('44', key.repository)
+  await expect(replaceCollection({ ...newKey, repositoryId: '44' }, [next], db)).rejects.toThrow(
     '需要管理员迁移',
   )
-  revoke.run('44')
-  grant.run(key.repositoryId, 'zixiao-labs/renamed')
-  expect(() =>
+  await revoke('44')
+  await grant(key.repositoryId, 'zixiao-labs/renamed')
+  await expect(
     replaceCollection({ ...newKey, repository: 'zixiao-labs/renamed' }, [next], db),
-  ).toThrow('需要管理员迁移')
-  expect(listDocuments(db).articles[0]?.slug).toBe('first')
-  revoke.run(key.repositoryId)
-  grant.run(key.repositoryId, key.repository)
-  replaceCollection(newKey, [next], db)
-  expect(findDocument('project', 'first', db)).toBeUndefined()
-  expect(listDocuments(db).articles.map((article) => article.slug)).toEqual(['next'])
-  expect(findCollection('project', db)?.articles.map((article) => article.slug)).toEqual(['next'])
+  ).rejects.toThrow('需要管理员迁移')
+  expect((await listDocuments(db)).articles[0]?.slug).toBe('first')
+  await revoke(key.repositoryId)
+  await grant(key.repositoryId, key.repository)
+  await replaceCollection(newKey, [next], db)
+  expect(await findDocument('project', 'first', db)).toBeUndefined()
+  expect((await listDocuments(db)).articles.map((article) => article.slug)).toEqual(['next'])
+  expect((await findCollection('project', db))?.articles.map((article) => article.slug)).toEqual([
+    'next',
+  ])
 })
 
 test('request parsing enforces the actual body size without relying on Content-Length', async () => {

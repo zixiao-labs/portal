@@ -2,17 +2,17 @@ import { expect, test, vi } from '@lightning-js/lightning'
 import { api } from '../../src/server/api'
 import { registerGithubUser, verifiedEmailUser } from '../../src/server/auth'
 import { newSession } from '../../src/server/session'
-import { canPublish, store } from '../../src/server/store'
+import { canPublish } from '../../src/server/store'
+import { testDatabase } from '../database'
 
 const origin = 'http://localhost:3000'
 const adminEmail = 'ops@zixiaolabs.com'
 
 test('only email-authenticated admins can manage users and multiple repositories', async () => {
-  vi.stubEnv('SQLITE_PATH', ':memory:')
+  await using _database = await testDatabase()
   vi.stubEnv('PORTAL_ORIGIN', origin)
   vi.stubEnv('PORTAL_RUNTIME_MODE', 'test')
   vi.stubEnv('PORTAL_ADMIN_EMAILS', adminEmail)
-  const db = store()
   const makeCookie = async (
     ...args: [Parameters<typeof newSession>[1], Parameters<typeof newSession>[2]]
   ) => (await newSession(new Request(origin), ...args)).split(';')[0]
@@ -30,9 +30,9 @@ test('only email-authenticated admins can manage users and multiple repositories
       path.split('?')[0],
     )
   try {
-    const admin = verifiedEmailUser(adminEmail)
-    const staff = verifiedEmailUser('member@zixiaolabs.com')
-    const visitor = registerGithubUser('reader@example.org', '50')
+    const admin = await verifiedEmailUser(adminEmail)
+    const staff = await verifiedEmailUser('member@zixiaolabs.com')
+    const visitor = await registerGithubUser('reader@example.org', '50')
     const adminSession = await makeCookie(admin, 'email')
     const sameAdminViaGithub = await makeCookie(admin, 'github')
     const member = await makeCookie(staff, 'email')
@@ -116,11 +116,11 @@ test('only email-authenticated admins can manage users and multiple repositories
     expect(await (await send(repos, 'GET', adminSession)).json()).toEqual({
       repositories: [{ ...first, repository: first.repository.toLowerCase() }, second],
     })
-    expect(canPublish(first.id, first.repository.toLowerCase())).toBe(true)
+    expect(await canPublish(first.id, first.repository.toLowerCase())).toBe(true)
     expect((await send(`${repos}/${first.id}`, 'DELETE', signedBackIn)).status).toBe(403)
     expect((await send(`${repos}/${first.id}`, 'DELETE', adminSession)).status).toBe(200)
-    expect(canPublish(first.id, first.repository.toLowerCase())).toBe(false)
-    expect(canPublish(second.id, second.repository)).toBe(true)
+    expect(await canPublish(first.id, first.repository.toLowerCase())).toBe(false)
+    expect(await canPublish(second.id, second.repository)).toBe(true)
 
     vi.stubEnv('PORTAL_ADMIN_EMAILS', '')
     for (const cookie of [adminSession, sameAdminViaGithub]) {
@@ -130,9 +130,8 @@ test('only email-authenticated admins can manage users and multiple repositories
     }
     expect((await send(users, 'GET', adminSession)).status).toBe(403)
     expect((await send(`${repos}/${second.id}`, 'DELETE', adminSession)).status).toBe(403)
-    expect(canPublish(second.id, second.repository)).toBe(true)
+    expect(await canPublish(second.id, second.repository)).toBe(true)
   } finally {
-    db.close()
     vi.unstubAllEnvs()
   }
 })

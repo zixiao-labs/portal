@@ -34,8 +34,10 @@ export default defineConfig({
         rolldownOptions: {
           external: [
             /^@modelcontextprotocol\/sdk\//,
+            '@redis/client',
             'jose',
             'nodemailer',
+            'pg',
             'rehype-parse',
             'rehype-raw',
             'rehype-sanitize',

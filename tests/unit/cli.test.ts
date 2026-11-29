@@ -2,7 +2,7 @@ import { expect, test, vi } from '@lightning-js/lightning'
 import { api } from '../../src/server/api'
 import { verifiedEmailUser } from '../../src/server/auth'
 import { newSession } from '../../src/server/session'
-import { store } from '../../src/server/store'
+import { testDatabase } from '../database'
 
 test('CLI credentials only administer users and expire, rotate, and revoke with the parent session', async () => {
   const origin = 'http://localhost:3000'
@@ -10,9 +10,9 @@ test('CLI credentials only administer users and expire, rotate, and revoke with 
   vi.stubEnv('PORTAL_RUNTIME_MODE', 'test')
   vi.stubEnv('PORTAL_ORIGIN', origin)
   vi.stubEnv('PORTAL_ADMIN_EMAILS', adminEmail)
-  vi.stubEnv('SQLITE_PATH', ':memory:')
   vi.stubEnv('GITHUB_ORG_ID', '11')
-  const db = store()
+  await using database = await testDatabase()
+  const { db } = database
   const send = (path: string, method = 'GET', headers?: HeadersInit) => {
     const url = new URL(path, origin)
     return api(new Request(url, { method, headers }), url.pathname)
@@ -21,8 +21,8 @@ test('CLI credentials only administer users and expire, rotate, and revoke with 
   const users = '/api/cli/users'
   const bearer = (token: string) => ({ Authorization: `Bearer ${token}` })
   try {
-    const admin = verifiedEmailUser(adminEmail)
-    const staff = verifiedEmailUser('cli-staff@zixiaolabs.com')
+    const admin = await verifiedEmailUser(adminEmail)
+    const staff = await verifiedEmailUser('cli-staff@zixiaolabs.com')
     const login = async (user: typeof admin, method: 'email' | 'github') =>
       (await newSession(new Request(origin), user, method)).split(';')[0]
     const web = { origin, cookie: await login(admin, 'email') }
@@ -41,7 +41,7 @@ test('CLI credentials only administer users and expire, rotate, and revoke with 
       expect(token).toMatch(/^zxc_[A-Za-z0-9_-]{43}$/)
       expect(Date.parse(expiresAt) - Date.now()).toBeLessThanOrEqual(30 * 60 * 1000)
       expect(Date.parse(expiresAt)).toBeGreaterThan(Date.now())
-      expect(db.prepare('SELECT hash FROM cli_credentials').get()?.hash).not.toContain(token)
+      expect((await db.one('SELECT hash FROM cli_credentials'))?.hash).not.toContain(token)
       return bearer(token)
     }
     const first = await issue()
@@ -71,7 +71,7 @@ test('CLI credentials only administer users and expire, rotate, and revoke with 
     expect((await send(users, 'GET', rotated)).status).toBe(401)
 
     const expired = await issue()
-    db.prepare('UPDATE cli_credentials SET expires=1').run()
+    await db.query('UPDATE cli_credentials SET expires=1')
     expect((await send(users, 'GET', expired)).status).toBe(401)
     const revoked = await issue()
     expect((await send(mint, 'DELETE', web)).status).toBe(200)
@@ -79,9 +79,8 @@ test('CLI credentials only administer users and expire, rotate, and revoke with 
     const loggedOut = await issue()
     expect((await send('/api/auth/logout', 'POST', web)).status).toBe(200)
     expect((await send(users, 'GET', loggedOut)).status).toBe(401)
-    expect(db.prepare('SELECT count(*) AS count FROM cli_credentials').get()?.count).toBe(0)
+    expect((await db.one('SELECT count(*)::int AS count FROM cli_credentials'))?.count).toBe(0)
   } finally {
-    db.close()
     vi.unstubAllEnvs()
   }
 })

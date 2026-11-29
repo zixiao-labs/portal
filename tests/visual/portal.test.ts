@@ -1,8 +1,7 @@
 import { afterAll, beforeAll, expect, test, vi } from '@lightning-js/lightning'
-import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { mkdir } from 'node:fs/promises'
 import { get, type Server } from 'node:http'
-import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import nodemailer, { type SendMailOptions } from 'nodemailer'
 import { chromium, type Browser, type Page } from 'playwright'
@@ -11,19 +10,19 @@ import { servePortal } from '../../scripts/http.mjs'
 import { hash, opaque } from '../../src/server/http'
 import { renderArticle, replaceCollection } from '../../src/server/publish'
 import { newSession } from '../../src/server/session'
-import { openStore } from '../../src/server/store'
+import { testDatabase } from '../database'
 
 const origin = 'http://127.0.0.1:4178'
-const admin = { id: 2, email: 'admin@zixiaolabs.com', employee: 1, github_id: '23456' }
+const admin = { id: '2', email: 'admin@zixiaolabs.com', employee: 1, github_id: '23456' }
 let session: string
 let adminSession: string
 let githubAdminSession: string
 let server: Server | undefined
 let browser: Browser | undefined
-let dir: string | undefined
+let database: Awaited<ReturnType<typeof testDatabase>> | undefined
 
 beforeAll(async () => {
-  dir = await mkdtemp(join(tmpdir(), 'portal-test-'))
+  database = await testDatabase()
   process.env.PORTAL_ORIGIN = origin
   process.env.PORTAL_RUNTIME_MODE = 'test'
   process.env.NODE_ENV = 'production'
@@ -31,21 +30,25 @@ beforeAll(async () => {
   process.env.GITHUB_CLIENT_ID = 'fake-client-id'
   process.env.GITHUB_CLIENT_SECRET = 'fake-client-secret'
   process.env.PORTAL_ADMIN_EMAILS = admin.email
-  process.env.SQLITE_PATH = join(dir, 'portal.sqlite')
   const time = Math.floor(Date.now() / 1000)
   {
-    using db = openStore(process.env.SQLITE_PATH)
-    db.prepare('INSERT INTO users VALUES (1, ?, 1, NULL)').run('employee@zixiaolabs.com')
-    db.prepare('INSERT INTO users VALUES (?, ?, ?, ?)').run(
+    const { db } = database
+    await db.query('INSERT INTO users VALUES (1, $1, 1, NULL), ($2, $3, $4, $5), (3, $6, 0, $7)', [
+      'employee@zixiaolabs.com',
       admin.id,
       admin.email,
       admin.employee,
       admin.github_id,
-    )
-    db.prepare('INSERT INTO employee_github_links VALUES (?)').run(admin.github_id)
-    db.prepare('INSERT INTO users VALUES (3, ?, 0, ?)').run('reader@example.org', '12345')
-    db.prepare('INSERT INTO publish_repositories VALUES (?, ?)').run('1', 'zixiao-labs/handbook')
-    replaceCollection(
+      'reader@example.org',
+      '12345',
+    ])
+    await db.query("SELECT setval(pg_get_serial_sequence('users', 'id'), 3)")
+    await db.query('INSERT INTO employee_github_links VALUES ($1)', [admin.github_id])
+    await db.query('INSERT INTO publish_repositories VALUES ($1, $2)', [
+      '1',
+      'zixiao-labs/handbook',
+    ])
+    await replaceCollection(
       {
         repository: 'zixiao-labs/handbook',
         repositoryId: '1',
@@ -63,16 +66,16 @@ beforeAll(async () => {
       db,
     )
     // Keep the displayed publication date fixed while session expiry still uses real time.
-    db.prepare('UPDATE collections SET published=? WHERE name=?').run(
+    await db.query('UPDATE collections SET published=$1 WHERE name=$2', [
       Date.parse('2026-01-01T00:00:00Z') / 1000,
       'handbook',
-    )
+    ])
   }
   session = (
     await newSession(
       new Request(origin),
       {
-        id: 1,
+        id: '1',
         email: 'employee@zixiaolabs.com',
         employee: 1,
         github_id: null,
@@ -94,7 +97,7 @@ beforeAll(async () => {
 afterAll(async () => {
   await browser?.close()
   if (server?.listening) await new Promise<void>((ok) => server!.close(() => ok()))
-  if (dir) await rm(dir, { force: true, recursive: true })
+  await database?.[Symbol.asyncDispose]()
 })
 
 async function expectMode(page: Page, mode: 'dark' | 'light') {
@@ -478,7 +481,7 @@ test('the header logo opens login for guests and the account for signed-in users
 
     const readerSession = await newSession(
       new Request(origin),
-      { id: 3, email: 'reader@example.org', employee: 0, github_id: '12345' },
+      { id: '3', email: 'reader@example.org', employee: 0, github_id: '12345' },
       'github',
     )
     await page.context().addCookies([
@@ -793,7 +796,7 @@ test('OAuth apps register, share read-only consent with a GitHub visitor and rev
     const ownerSession = await newSession(
       new Request(origin),
       {
-        id: 1,
+        id: '1',
         email: 'employee@zixiaolabs.com',
         employee: 1,
         github_id: null,

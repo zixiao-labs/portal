@@ -9,3 +9,6 @@ node_modules
 /.nasti/
 /artifacts/
 /src/routeTree.gen.ts
+/deploy/production-data/postgres-bootstrap
+/deploy/production-data/redis/users.acl
+/deploy/production-data/redis/.users.acl.*

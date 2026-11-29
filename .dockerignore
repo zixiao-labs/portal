@@ -10,3 +10,4 @@ artifacts
 node_modules
 .DS_Store
 src/routeTree.gen.ts
+deploy/production-data

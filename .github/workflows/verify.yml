@@ -12,6 +12,19 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-26.04
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: portal
+          POSTGRES_PASSWORD: portal
+          POSTGRES_DB: portal_test
+        ports: [5432/tcp]
+        options: --health-cmd pg_isready --health-interval 2s --health-timeout 3s --health-retries 15
+      redis:
+        image: redis:7-alpine
+        ports: [6379/tcp]
+        options: --health-cmd "redis-cli ping" --health-interval 2s --health-timeout 3s --health-retries 15
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Record the tested PR revision
@@ -30,9 +43,14 @@ jobs:
         run: |
           bash -n scripts/send-portal-deployment.sh
           bash -n scripts/deploy-portal.sh
+          bash -n scripts/backup-portal-sqlite.sh
+          bash -n deploy/production-data/set-redis-password.sh
       - run: pnpm build
       - run: pnpm typecheck
       - run: pnpm test
+        env:
+          TEST_DATABASE_URL: postgresql://portal:portal@127.0.0.1:${{ job.services.postgres.ports[5432] }}/portal_test
+          TEST_REDIS_URL: redis://127.0.0.1:${{ job.services.redis.ports[6379] }}
       - run: pnpm test:action
       - run: pnpm test:visual
 
@@ -75,9 +93,12 @@ jobs:
           DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
           DEPLOY_PORT: ${{ vars.DEPLOY_PORT }}
           DEPLOY_USER: ${{ vars.DEPLOY_USER }}
+          PORTAL_DATA_NETWORK: ${{ vars.PORTAL_DATA_NETWORK }}
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
           DEPLOY_SSH_KNOWN_HOSTS: ${{ secrets.DEPLOY_SSH_KNOWN_HOSTS }}
           PORTAL_SECRET: ${{ secrets.PORTAL_SECRET }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          REDIS_URL: ${{ secrets.REDIS_URL }}
           GITHUB_CLIENT_ID: ${{ secrets.PORTAL_GITHUB_CLIENT_ID }}
           GITHUB_CLIENT_SECRET: ${{ secrets.PORTAL_GITHUB_CLIENT_SECRET }}
           GITHUB_ORG_ID: ${{ secrets.PORTAL_GITHUB_ORG_ID }}
