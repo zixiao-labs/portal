@@ -1,7 +1,6 @@
-import { createFileRoute, redirect } from '@tanstack/react-router'
+import { createFileRoute, lazyRouteComponent, redirect } from '@tanstack/react-router'
 import { canonicalOrigin } from '../deployment.mjs'
 import { getLoginSessionState } from '../login-session'
-import { LoginPage } from '../ui/login'
 
 export const Route = createFileRoute('/login')({
   validateSearch: (search): { error?: string; mcp?: true; verifyEmail?: true } => ({
@@ -27,10 +26,5 @@ export const Route = createFileRoute('/login')({
     ],
     links: [{ rel: 'canonical', href: `${canonicalOrigin}/login` }],
   }),
-  component: LoginRoute,
+  component: lazyRouteComponent(() => import('../ui/login'), 'LoginRoute'),
 })
-
-function LoginRoute() {
-  const { error, mcp } = Route.useSearch()
-  return <LoginPage key={mcp ? 'mcp' : 'login'} oauthError={error} mcp={mcp} />
-}

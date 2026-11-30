@@ -1,5 +1,4 @@
-import { createFileRoute } from '@tanstack/react-router'
-import { AccountPage } from '../ui/account'
+import { createFileRoute, lazyRouteComponent } from '@tanstack/react-router'
 
 export const Route = createFileRoute('/account')({
   ssr: false,
@@ -15,9 +14,5 @@ export const Route = createFileRoute('/account')({
       <p role="status">正在打开个人中心…</p>
     </main>
   ),
-  component: AccountRoute,
+  component: lazyRouteComponent(() => import('../ui/account'), 'AccountPage'),
 })
-
-function AccountRoute() {
-  return <AccountPage githubResult={Route.useSearch().github} />
-}

@@ -2,6 +2,7 @@ import { afterAll, beforeAll, expect, test, vi } from '@lightning-js/lightning'
 import { mkdir } from 'node:fs/promises'
 import { get, type Server } from 'node:http'
 import { resolve } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 import nodemailer, { type SendMailOptions } from 'nodemailer'
 import { chromium, type Browser, type Page } from 'playwright'
@@ -60,7 +61,11 @@ beforeAll(async () => {
         await renderArticle(
           'guide/start.md',
           '# Handbook\n\nThis document is publicly available.\n\n' +
-            '> Start with the [document library](/docs).\n\n```sh\npnpm install\n```\n',
+            '## 安装\n\n> Start with the [document library](/docs).\n\n```sh\npnpm install\n```\n\n' +
+            '### 配置\n\n| Setting | Value |\n| --- | --- |\n| Environment | Local |\n\n' +
+            '## Troubleshooting\n\n```text\n' +
+            'A long example command that should scroll inside its code block, not across the entire mobile page.' +
+            '\n```\n',
         ),
       ],
       db,
@@ -519,14 +524,22 @@ test('public documents render with SEO, route to an article, and can be searched
     expect((await fetch(`${origin}/docs/missing`)).status).toBe(404)
     const direct = await fetch(`${origin}/docs/handbook/guide/start`)
     expect(direct.status).toBe(200)
-    expect(await direct.text()).toContain('This document is publicly available.')
+    const articleHtml = await direct.text()
+    expect(articleHtml).toContain('This document is publicly available.')
+    expect(articleHtml).toContain('id="section-安装"')
+    expect(articleHtml).toContain('href="#section-%E5%AE%89%E8%A3%85"')
     const missing = await fetch(`${origin}/docs/handbook/unknown`)
     expect(missing.status).toBe(404)
     await page.goto(`${origin}/docs`)
     await screenshot(page, 'docs-desktop')
-    await page.getByLabel('搜索文档').fill('does not exist')
-    expect(await page.getByRole('status').textContent()).toContain('没有与')
-    await page.getByLabel('搜索文档').fill('handbook')
+    const search = page.getByRole('searchbox', { name: '搜索文档' })
+    await search.fill('does not exist')
+    await page.getByRole('heading', { name: '没有匹配的文档' }).waitFor()
+    expect(await page.getByRole('status').textContent()).toBe('找到 0 篇文档')
+    await page.getByRole('button', { name: '清除搜索' }).click()
+    expect(await search.inputValue()).toBe('')
+    await search.fill('handbook guide/start.md')
+    expect(await page.getByRole('status').textContent()).toBe('找到 1 篇文档')
     await page.emulateMedia({ colorScheme: 'dark' })
     await expectMode(page, 'dark')
     await screenshot(page, 'docs-desktop-dark')
@@ -539,10 +552,18 @@ test('public documents render with SEO, route to an article, and can be searched
     await page.setViewportSize({ width: 390, height: 844 })
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390)
     await screenshot(page, 'collection-mobile-dark')
+    const collectionSearch = page.getByRole('searchbox', { name: '搜索仓库文档' })
+    await collectionSearch.fill('missing')
+    await page.getByRole('heading', { name: '没有匹配的文档' }).waitFor()
+    await collectionSearch.press('Escape')
     await page.setViewportSize({ width: 1440, height: 900 })
     await page.getByRole('link', { name: /Handbook/ }).click()
     await page.getByRole('heading', { name: 'Handbook', exact: true }).waitFor()
     await expectMode(page, 'dark')
+    await page
+      .getByRole('navigation', { name: '本页目录' })
+      .getByRole('link', { name: '配置' })
+      .waitFor()
     await screenshot(page, 'article-desktop-dark')
     expect(await page.locator('link[rel="canonical"]').getAttribute('href')).toBe(
       'https://zixiaolabs.com/docs/handbook/guide/start',
@@ -550,6 +571,62 @@ test('public documents render with SEO, route to an article, and can be searched
     const sitemap = await (await fetch(`${origin}/sitemap.xml`)).text()
     expect(sitemap).toContain(`${origin}/docs/handbook</loc>`)
     expect(sitemap).toContain(`${origin}/docs/handbook/guide/start</loc>`)
+  } finally {
+    await page.close()
+  }
+})
+
+test('public documents serve build assets compressed when the browser accepts gzip', async () => {
+  const html = await (await fetch(`${origin}/docs`)).text()
+  const asset = html.match(/rel="stylesheet" href="(\/assets\/[^"]+\.css)"/)?.[1]
+  expect(asset).toBeDefined()
+  const gzip = await fetch(`${origin}${asset}`, { headers: { 'Accept-Encoding': 'gzip' } })
+  const identity = await fetch(`${origin}${asset}`, { headers: { 'Accept-Encoding': 'identity' } })
+  expect(gzip.headers.get('Content-Encoding')).toBe('gzip')
+  expect(gzip.headers.get('Vary')).toBe('Accept-Encoding')
+  expect(identity.headers.get('Content-Encoding')).toBeNull()
+  expect(Number(gzip.headers.get('Content-Length'))).toBeLessThan(
+    Number(identity.headers.get('Content-Length')),
+  )
+  expect(await gzip.text()).toBe(await identity.text())
+})
+
+test('a public article can be read and navigated on mobile without JavaScript', async () => {
+  const page = await browser!.newPage({
+    viewport: { width: 375, height: 812 },
+    javaScriptEnabled: false,
+    reducedMotion: 'reduce',
+  })
+  try {
+    await page.goto(`${origin}/docs/handbook/guide/start`)
+    await page.getByRole('heading', { name: 'Handbook', exact: true }).waitFor()
+    const disclosure = page.locator('.doc-toc-mobile summary')
+    expect(
+      await disclosure.evaluate((summary) => summary.parentElement!.hasAttribute('open')),
+    ).toBe(false)
+    await disclosure.press('Enter')
+    await screenshot(page, 'article-mobile-outline')
+    const toc = page.getByRole('navigation', { name: '本页目录' })
+    await toc.getByRole('link', { name: 'Troubleshooting' }).press('Enter')
+    await page.locator('#section-troubleshooting:target:focus').waitFor()
+    await page.getByRole('table').waitFor()
+    const wideCode = page.locator('.doc-prose pre').last()
+    expect(await wideCode.evaluate((pre) => pre.scrollWidth > pre.clientWidth)).toBe(true)
+    await wideCode.scrollIntoViewIfNeeded()
+    await wideCode.focus()
+    await page.keyboard.press('ArrowRight')
+    // Poll from Node: requestAnimationFrame in the page is disabled in this context.
+    let scrollLeft = 0
+    for (let attempt = 0; attempt < 30 && !scrollLeft; attempt++) {
+      scrollLeft = await wideCode.evaluate((pre) => pre.scrollLeft)
+      if (!scrollLeft) await delay(100)
+    }
+    expect(scrollLeft).toBeGreaterThan(0)
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(375)
+    await page.setViewportSize({ width: 812, height: 375 })
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(812)
+    await page.getByRole('link', { name: '返回仓库文档' }).click()
+    await page.waitForURL('**/docs/handbook')
   } finally {
     await page.close()
   }

@@ -1,8 +1,7 @@
-import { createFileRoute } from '@tanstack/react-router'
+import { createFileRoute, lazyRouteComponent } from '@tanstack/react-router'
 import { canonicalOrigin } from '../deployment.mjs'
 import { documentCollection } from '../doc-data'
 import { collectionPath, llmsPath } from '../doc-path'
-import { DocumentCollection } from '../ui/documents'
 
 export const Route = createFileRoute('/docs/$collection/')({
   loader: ({ params }) => documentCollection({ data: params.collection }),
@@ -12,7 +11,7 @@ export const Route = createFileRoute('/docs/$collection/')({
     return {
       meta: [
         { title: `${name}｜紫霄实验室文档库` },
-        { name: 'description', content: `Browse the published documentation for ${repository}.` },
+        { name: 'description', content: `浏览 ${repository} 发布的公开文档。` },
       ],
       links: [
         { rel: 'canonical', href: canonicalOrigin + collectionPath(name) },
@@ -20,9 +19,5 @@ export const Route = createFileRoute('/docs/$collection/')({
       ],
     }
   },
-  component: CollectionRoute,
+  component: lazyRouteComponent(() => import('../ui/document-catalog'), 'DocumentCollection'),
 })
-
-function CollectionRoute() {
-  return <DocumentCollection {...Route.useLoaderData()} />
-}
