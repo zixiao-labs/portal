@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Presentation starter</title>
+    <link rel="stylesheet" href="../../design-tokens.css" />
+    <style>
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        background: var(--color-background);
+        color: var(--color-foreground);
+        font: 1rem/1.6 system-ui, sans-serif;
+      }
+      nav, main {
+        max-inline-size: 64rem;
+        margin-inline: auto;
+        padding: var(--primitive-spacing-4);
+      }
+      nav {
+        display: flex;
+        flex-wrap: wrap;
+        gap: var(--primitive-spacing-4);
+      }
+      nav a {
+        display: inline-flex;
+        align-items: center;
+        min-block-size: 44px;
+      }
+      a { color: var(--color-primary); }
+      a:focus-visible, section:focus-visible {
+        outline: 2px solid var(--color-primary);
+        outline-offset: 4px;
+      }
+      section {
+        display: grid;
+        align-content: center;
+        min-block-size: min(64svh, 36rem);
+        margin-block-end: var(--primitive-spacing-6);
+        padding: clamp(var(--primitive-spacing-4), 6vw, var(--primitive-spacing-12));
+        border: 1px solid var(--color-border);
+        border-radius: var(--card-radius);
+        background: var(--card-bg);
+        overflow-wrap: anywhere;
+      }
+      section:target { border-color: var(--color-primary); }
+      h1, h2 {
+        margin: 0;
+        font-size: clamp(1.7rem, 5vw, 3rem);
+        line-height: 1.2;
+      }
+      p {
+        max-inline-size: 62ch;
+        margin-block: var(--primitive-spacing-4) 0;
+      }
+      section > span { color: var(--color-primary); }
+      @media print {
+        nav { display: none; }
+        section { break-inside: avoid; break-after: page; }
+        section:last-child { break-after: auto; }
+      }
+    </style>
+  </head>
+  <body>
+    <nav aria-label="Slide contents">
+      <a href="#purpose">1. Purpose</a>
+      <a href="#evidence">2. Evidence</a>
+      <a href="#next-step">3. Next step</a>
+    </nav>
+    <main>
+      <section id="purpose" tabindex="-1" aria-labelledby="purpose-title">
+        <span>01 / Purpose</span>
+        <h1 id="purpose-title">State the decision</h1>
+        <p>Explain what the audience should understand or decide by the end.</p>
+      </section>
+      <section id="evidence" tabindex="-1" aria-labelledby="evidence-title">
+        <span>02 / Evidence</span>
+        <h2 id="evidence-title">Show the evidence</h2>
+        <p>Use one concrete example or add a labelled chart and its data table.</p>
+      </section>
+      <section id="next-step" tabindex="-1" aria-labelledby="next-step-title">
+        <span>03 / Next step</span>
+        <h2 id="next-step-title">Agree on the next step</h2>
+        <p>Name the action, its owner, and when it should happen.</p>
+      </section>
+    </main>
+  </body>
+</html>
