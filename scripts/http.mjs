@@ -7,6 +7,7 @@ import { acceptsHost } from '../src/deployment.mjs'
 export function servePortal(handler, { origin, assets }) {
   const staticFiles = sirv(assets, {
     etag: true,
+    gzip: true,
     setHeaders(res, pathname) {
       if (pathname === '/sw.js' || pathname === '/manifest.webmanifest')
         res.setHeader('Cache-Control', 'no-cache')

@@ -1,4 +1,4 @@
-import { Link } from '@tanstack/react-router'
+import { Link, getRouteApi } from '@tanstack/react-router'
 import { Button, TextField } from '@zixiao-labs/ui-kits-react'
 import { useEffect, useState, type FormEvent } from 'react'
 import type { AccountInfo } from '../account-info'
@@ -62,7 +62,10 @@ function Feedback({ error, notice }: { error: string; notice?: string }) {
   )
 }
 
-export function AdminPage({ view }: { view: AdminView }) {
+const adminRoute = getRouteApi('/admin')
+
+export function AdminPage() {
+  const view = adminRoute.useSearch().view ?? 'users'
   const [access, setAccess] = useState<
     NonNullable<AccountInfo['adminAccess']> | 'loading' | 'denied'
   >('loading')

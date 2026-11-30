@@ -1,12 +1,15 @@
 import { ArrowRight, LogoGithub } from '@gravity-ui/icons'
-import { Link } from '@tanstack/react-router'
+import { Link, getRouteApi } from '@tanstack/react-router'
 import { Button } from '@zixiao-labs/ui-kits-react'
 import { useEffect, useState } from 'react'
 import type { AccountInfo } from '../account-info'
 import { AdminVerification } from './admin-verification'
 import { requestJson, RequestError, userMessage } from './request'
 
-export function AccountPage({ githubResult }: { githubResult?: 'linked' | 'conflict' | 'error' }) {
+const accountRoute = getRouteApi('/account')
+
+export function AccountPage() {
+  const { github: githubResult } = accountRoute.useSearch()
   const [account, setAccount] = useState<AccountInfo>()
   const [error, setError] = useState('')
   const [showResult, setShowResult] = useState(true)

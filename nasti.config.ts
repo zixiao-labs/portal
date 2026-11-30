@@ -1,6 +1,7 @@
 import { defineConfig, tanstackStart } from '@nasti-toolchain/nasti'
 import { readFile, readdir } from 'node:fs/promises'
 import { join, relative, sep } from 'node:path'
+import { gzipSync } from 'node:zlib'
 
 export default defineConfig({
   framework: 'react',
@@ -22,6 +23,24 @@ export default defineConfig({
             source: await readFile(path),
           })
         }
+      },
+    },
+    {
+      name: 'portal:precompress-assets',
+      apply: 'build',
+      generateBundle: {
+        order: 'post',
+        handler(_options, bundle) {
+          if (this.environment.name !== 'client' || !bundle) return
+          for (const [fileName, item] of Object.entries(bundle)) {
+            if (!/^assets\/.+\.(?:js|css|svg)$/.test(fileName) || !item || typeof item !== 'object')
+              continue
+            const source = 'code' in item ? item.code : 'source' in item ? item.source : undefined
+            if (typeof source !== 'string' && !(source instanceof Uint8Array)) continue
+            if (Buffer.byteLength(source) < 1024) continue
+            this.emitFile({ type: 'asset', fileName: `${fileName}.gz`, source: gzipSync(source) })
+          }
+        },
       },
     },
   ],

@@ -2,6 +2,7 @@ import { HeadContent, Link, Outlet, Scripts, createRootRoute } from '@tanstack/r
 import { useEffect, type ReactNode } from 'react'
 import '@zixiao-labs/ui-kits-react/styles.css'
 import '../portal.css'
+import '../documents.css'
 import logo from '../../assets/zixiao-logo-2.svg?url'
 import { appearanceScript, defaults, paletteCss } from '../ui/appearance'
 import { Footer, Header } from '../ui/shell'

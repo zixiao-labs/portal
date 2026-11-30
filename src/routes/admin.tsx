@@ -1,5 +1,5 @@
-import { createFileRoute } from '@tanstack/react-router'
-import { AdminPage, type AdminView } from '../ui/admin'
+import { createFileRoute, lazyRouteComponent } from '@tanstack/react-router'
+import type { AdminView } from '../ui/admin'
 
 export const Route = createFileRoute('/admin')({
   ssr: false,
@@ -15,9 +15,5 @@ export const Route = createFileRoute('/admin')({
       <p role="status">正在打开管理后台…</p>
     </main>
   ),
-  component: AdminRoute,
+  component: lazyRouteComponent(() => import('../ui/admin'), 'AdminPage'),
 })
-
-function AdminRoute() {
-  return <AdminPage view={Route.useSearch().view ?? 'users'} />
-}

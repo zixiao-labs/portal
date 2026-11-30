@@ -1,7 +1,6 @@
-import { createFileRoute } from '@tanstack/react-router'
+import { createFileRoute, lazyRouteComponent } from '@tanstack/react-router'
 import { canonicalOrigin } from '../deployment.mjs'
 import { documentIndex } from '../doc-data'
-import { DocumentIndex } from '../ui/documents'
 
 export const Route = createFileRoute('/docs/')({
   loader: () => documentIndex(),
@@ -12,9 +11,5 @@ export const Route = createFileRoute('/docs/')({
     ],
     links: [{ rel: 'canonical', href: `${canonicalOrigin}/docs` }],
   }),
-  component: DocsRoute,
+  component: lazyRouteComponent(() => import('../ui/document-catalog'), 'DocumentIndex'),
 })
-
-function DocsRoute() {
-  return <DocumentIndex {...Route.useLoaderData()} />
-}

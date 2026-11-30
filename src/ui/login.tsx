@@ -1,5 +1,5 @@
 import { ArrowRight, LogoGithub } from '@gravity-ui/icons'
-import { Link } from '@tanstack/react-router'
+import { Link, getRouteApi } from '@tanstack/react-router'
 import { Button, TextField } from '@zixiao-labs/ui-kits-react'
 import { useEffect, useState, type FormEvent } from 'react'
 import logo from '../../assets/zixiao-logo-2.svg?url'
@@ -21,7 +21,14 @@ const approveLabels: Record<OAuthScope, string> = {
   'docs:repositories': '允许管理发布权限',
 }
 
-export function LoginPage({ oauthError, mcp }: { oauthError?: string; mcp?: boolean }) {
+const loginRoute = getRouteApi('/login')
+
+export function LoginRoute() {
+  const { error, mcp } = loginRoute.useSearch()
+  return <LoginPage key={mcp ? 'mcp' : 'login'} oauthError={error} mcp={mcp} />
+}
+
+function LoginPage({ oauthError, mcp }: { oauthError?: string; mcp?: boolean }) {
   const [email, setEmail] = useState('')
   const [code, setCode] = useState('')
   const [sent, setSent] = useState(false)
