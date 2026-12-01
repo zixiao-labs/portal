@@ -6,9 +6,13 @@ import type { OAuthTokens } from '@modelcontextprotocol/sdk/shared/auth.js'
 import { decodeJwt, jwtVerify, SignJWT } from 'jose'
 import { createHmac } from 'node:crypto'
 import {
+  deviceGrantType,
   oauthAppsPath,
+  oauthConsentPath,
+  oauthDeviceVerifyPath,
   type OAuthApp,
   type OAuthAudience,
+  type OAuthConsent,
   type OAuthScope,
 } from '../../src/oauth-app-info'
 import { api } from '../../src/server/api'
@@ -124,6 +128,250 @@ async function approve(pending: Response, sessionCookie: string, decision = 'app
   expect((await approve()).status).toBe(409)
   return redirect.searchParams
 }
+
+async function startDevice(app: OAuthApp, fields: Record<string, string> = {}) {
+  const response = await request(
+    `${oauth}/device/code`,
+    form({ client_id: app.clientId, ...fields }),
+  )
+  expect(response.status).toBe(200)
+  expect(response.headers.get('cache-control')).toBe('no-store')
+  expect(response.headers.get('pragma')).toBe('no-cache')
+  const device: {
+    device_code: string
+    user_code: string
+    verification_uri: string
+    expires_in: number
+    interval: number
+  } = await response.json()
+  return {
+    ...device,
+    poll: (overrides: Record<string, string> = {}) =>
+      request(
+        `${oauth}/token`,
+        form({
+          grant_type: deviceGrantType,
+          client_id: app.clientId,
+          device_code: device.device_code,
+          ...overrides,
+        }),
+      ),
+  }
+}
+
+async function enterDeviceCode(userCode: string, sessionCookie = '') {
+  const response = await request(oauthDeviceVerifyPath, jsonBody({ userCode }))
+  expect(response.status).toBe(200)
+  return { origin, cookie: [sessionCookie, cookieFrom(response)].filter(Boolean).join('; ') }
+}
+
+async function deviceDecision(headers: HeadersInit, decision: 'approve' | 'deny' = 'approve') {
+  const view = await request(oauthConsentPath, { headers })
+  const consent = (await view.json()) as OAuthConsent
+  if (consent.stage !== 'approve') throw new Error(`Device consent is not ready: ${view.status}`)
+  return request(oauthConsentPath, form({ id: consent.id, decision }, headers))
+}
+
+test('a callback-free client discovers and redeems a device grant exactly once', async () => {
+  const metadata = await request('/.well-known/oauth-authorization-server')
+  expect(await metadata.json()).toMatchObject({
+    device_authorization_endpoint: origin + oauth + '/device/code',
+    grant_types_supported: ['authorization_code', deviceGrantType],
+  })
+  const owner = await browserSession('device-cli-owner@zixiaolabs.com')
+  const reader = await browserSession('device-reader@example.org', 'github')
+  const registration = await request(
+    oauthAppsPath,
+    jsonBody(
+      {
+        name: 'Handbook CLI',
+        scopes: ['docs:read', 'oauth:apps'],
+        audience: 'all',
+      },
+      owner,
+    ),
+  )
+  expect(registration.status).toBe(201)
+  const app = (await registration.json()) as OAuthApp
+  expect(app.redirectUris).toEqual([])
+  expect((await startFlow({}, app)).pending.status).toBe(400)
+  for (const [fields, error] of [
+    [{ scope: scope }, 'invalid_scope'],
+    [{ resource: `${origin}/api/account` }, 'invalid_target'],
+    [{ client_id: `zxa_${opaque()}` }, 'invalid_client'],
+  ] as const) {
+    const invalid = await request(
+      `${oauth}/device/code`,
+      form({ client_id: app.clientId, ...fields }),
+    )
+    expect(await invalid.json()).toMatchObject({ error })
+  }
+  const firstTime = Date.now()
+  let seconds = 0
+  const clock = vi.spyOn(Date, 'now').mockImplementation(() => firstTime + seconds * 1000)
+  try {
+    const device = await startDevice(app, { scope: 'docs:read', resource })
+    expect(device.verification_uri).toBe(`${origin}/login?device=verify`)
+    expect(device.user_code).toMatch(/^[A-Z0-9]{5}-[A-Z0-9]{5}$/)
+    expect(device.expires_in).toBe(600)
+    expect(device.interval).toBe(5)
+    expect(await (await device.poll({ client_id: `zxa_${opaque()}` })).json()).toMatchObject({
+      error: 'invalid_grant',
+    })
+    expect(await (await device.poll({ resource: `${origin}/api/account` })).json()).toMatchObject({
+      error: 'invalid_target',
+    })
+    expect(await (await device.poll()).json()).toMatchObject({ error: 'slow_down' })
+    seconds += device.interval + 5
+    expect(await (await device.poll()).json()).toMatchObject({ error: 'authorization_pending' })
+    const headers = await enterDeviceCode(device.user_code.toLowerCase().replace('-', ' '), reader)
+    const consent = await (await request(oauthConsentPath, { headers })).json()
+    expect(consent).toMatchObject({
+      appName: 'Handbook CLI',
+      scopes: ['docs:read'],
+      email: 'device-reader@example.org',
+      userCode: device.user_code,
+      stage: 'approve',
+    })
+    expect(consent.redirectUri).toBeUndefined()
+    expect((await deviceDecision(headers)).headers.get('location')).toBe(
+      `${origin}/login?device=approved`,
+    )
+    expect(
+      (await request(oauthConsentPath, form({ id: consent.id, decision: 'deny' }, headers))).status,
+    ).toBe(409)
+    seconds += device.interval
+    // The earlier slow_down persists for all subsequent requests.
+    expect(await (await device.poll()).json()).toMatchObject({ error: 'slow_down' })
+    seconds += device.interval + 10
+    const results = await Promise.all([device.poll(), device.poll()])
+    expect(results.map(({ status }) => status).sort()).toEqual([200, 400])
+    const tokens = await results.find(({ ok }) => ok)!.json()
+    expect(tokens).toMatchObject({ token_type: 'Bearer', scope: 'docs:read', expires_in: 1800 })
+    expect(await results.find(({ ok }) => !ok)!.json()).toMatchObject({ error: 'expired_token' })
+    expect(await mcpAccess(tokens.access_token, resource)).toMatchObject({
+      user: { email: 'device-reader@example.org' },
+      scopes: ['docs:read'],
+    })
+    expect(
+      (
+        await request(
+          `${oauth}/revoke`,
+          form({
+            token: tokens.access_token,
+            client_id: app.clientId,
+          }),
+        )
+      ).status,
+    ).toBe(200)
+    expect(await mcpAccess(tokens.access_token, resource)).toBeUndefined()
+  } finally {
+    clock.mockRestore()
+  }
+})
+
+test('device decisions enforce same-origin, audience, work-email verification and expiry', async () => {
+  const owner = await browserSession('device-consent-owner@zixiaolabs.com')
+  const githubOwner = await browserSession('device-consent-owner@zixiaolabs.com', 'github')
+  const visitor = await browserSession('device-visitor@example.org', 'github')
+  const app = await registerApp(owner, ['docs:read', 'oauth:apps'])
+  const device = await startDevice(app)
+  const untrusted = jsonBody({ userCode: device.user_code })
+  untrusted.headers.origin = 'https://untrusted.example'
+  expect((await request(oauthDeviceVerifyPath, untrusted)).status).toBe(403)
+  const visitorHeaders = await enterDeviceCode(device.user_code, visitor)
+  expect((await request(oauthConsentPath, { headers: visitorHeaders })).status).toBe(403)
+  const githubHeaders = await enterDeviceCode(device.user_code, githubOwner)
+  expect(await (await request(oauthConsentPath, { headers: githubHeaders })).json()).toMatchObject({
+    stage: 'work-email',
+  })
+  expect(
+    (await request(oauthConsentPath, form({ id: opaque(), decision: 'approve' }, githubHeaders)))
+      .status,
+  ).toBe(403)
+  const ownerHeaders = await enterDeviceCode(device.user_code, owner)
+  const denied = await deviceDecision(ownerHeaders, 'deny')
+  expect(denied.headers.get('location')).toBe(`${origin}/login?device=denied`)
+  expect(await (await device.poll()).json()).toMatchObject({ error: 'access_denied' })
+  expect(
+    (await request(oauthDeviceVerifyPath, jsonBody({ userCode: device.user_code }))).status,
+  ).toBe(400)
+
+  const expired = await startDevice(app)
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + expired.expires_in * 1000)
+  try {
+    expect(await (await expired.poll()).json()).toMatchObject({ error: 'expired_token' })
+    expect(
+      (await request(oauthDeviceVerifyPath, jsonBody({ userCode: expired.user_code }))).status,
+    ).toBe(400)
+  } finally {
+    clock.mockRestore()
+  }
+})
+
+test('device state follows OAuth app changes, token clearing and session revocation', async () => {
+  const owner = await browserSession('device-state-owner@zixiaolabs.com')
+  const app = await registerApp(owner, 'docs:read')
+  const path = `${oauthAppsPath}/${app.clientId}`
+  const change = (suffix: string, method = 'DELETE', body?: object) => {
+    const init = jsonBody(body ?? {}, owner)
+    return request(path + suffix, { ...init, method })
+  }
+  const approved = await startDevice(app)
+  const pending = await startDevice(app)
+  const headers = await enterDeviceCode(pending.user_code, owner)
+  expect((await deviceDecision(await enterDeviceCode(approved.user_code, owner))).status).toBe(303)
+  expect(await (await change('/tokens')).json()).toMatchObject({ revoked: 1 })
+  expect(await (await approved.poll()).json()).toMatchObject({ error: 'expired_token' })
+  expect(await (await request(oauthConsentPath, { headers })).json()).toMatchObject({
+    stage: 'approve',
+  })
+  expect((await change('', 'PATCH', { audience: 'all', scopes: ['docs:read'] })).status).toBe(200)
+  expect((await request(oauthConsentPath, { headers })).status).toBe(409)
+  expect(await (await pending.poll()).json()).toMatchObject({ error: 'expired_token' })
+  const sessionBound = await startDevice(app)
+  const reader = await browserSession('device-logout@example.org', 'github')
+  expect((await deviceDecision(await enterDeviceCode(sessionBound.user_code, reader))).status).toBe(
+    303,
+  )
+  expect(
+    (await request('/api/auth/logout', { method: 'POST', headers: { origin, cookie: reader } }))
+      .status,
+  ).toBe(200)
+  expect(await (await sessionBound.poll()).json()).toMatchObject({ error: 'expired_token' })
+  const unregistered = await startDevice(app)
+  expect((await change('')).status).toBe(200)
+  expect(await (await unregistered.poll()).json()).toMatchObject({ error: 'expired_token' })
+})
+
+test('browser code lookup commits a shared limit even on unsuccessful attempts', async () => {
+  const app = await registerApp(
+    await browserSession('device-limit-owner@zixiaolabs.com'),
+    'docs:read',
+  )
+  const device = await startDevice(app)
+  const current = Date.now()
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(current)
+  const bucket = Math.floor(current / 60000)
+  try {
+    await store().query(
+      `INSERT INTO oauth_device_verification_limits VALUES ($1, 299)
+       ON CONFLICT (bucket) DO UPDATE SET count=299`,
+      [bucket],
+    )
+    const unknown = device.user_code.replace(/^./, (first) => (first === 'Z' ? 'Y' : 'Z'))
+    expect((await request(oauthDeviceVerifyPath, jsonBody({ userCode: unknown }))).status).toBe(400)
+    expect(
+      (await request(oauthDeviceVerifyPath, jsonBody({ userCode: device.user_code }))).status,
+    ).toBe(429)
+    clock.mockReturnValue(current + 60000)
+    expect(
+      (await request(oauthDeviceVerifyPath, jsonBody({ userCode: device.user_code }))).status,
+    ).toBe(200)
+  } finally {
+    clock.mockRestore()
+  }
+})
 
 test('a real MCP SDK client discovers OAuth and manages the same grants as the admin API', async () => {
   const cookie = await browserSession(adminEmail)

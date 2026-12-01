@@ -133,7 +133,7 @@ export async function mcp(request: Request, origin: string) {
       'register_oauth_app',
       {
         description:
-          'Register a PKCE OAuth application under your employee account. Defaults to owner-only authorization; use audience "all" to let other users authorize as themselves. Returns a public Client ID, not a token.',
+          'Register an OAuth application under your employee account. Omit redirectUris for device-only authorization; clients with callbacks can also use S256 PKCE. Defaults to owner-only authorization. Returns a public Client ID, not a token.',
         inputSchema: appRegistration.shape,
         annotations: {
           readOnlyHint: false,
@@ -164,7 +164,7 @@ export async function mcp(request: Request, origin: string) {
       'clear_oauth_app_tokens',
       {
         description:
-          'Revoke all active tokens and approved codes for your app, keeping its registration. Clearing this app ends your current MCP connection.',
+          'Revoke all active tokens, approved codes and approved device requests for your app, keeping its registration. Clearing this app ends your current MCP connection.',
         inputSchema: { clientId },
         annotations: {
           readOnlyHint: false,

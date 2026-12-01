@@ -60,7 +60,7 @@ test('imports historical accounts, documents and replay records without losing b
       publish_runs: 1,
     })
     expect(await checkDatabase(pool)).toMatchObject({
-      schema_version: 2,
+      schema_version: 3,
       sqlite_backup_sha256: sha256,
     })
     expect(await db.all('SELECT * FROM users ORDER BY id')).toEqual([
@@ -190,6 +190,7 @@ test('the PostgreSQL upgrade preserves read-only sharing without opting write ap
   await using target = await testDatabase()
   const { pool, db } = target
   await pool.query(`
+    DROP TABLE oauth_device_grants, oauth_device_verification_limits;
     ALTER TABLE oauth_app_registrations DROP COLUMN audience;
     UPDATE portal_database SET schema_version=1 WHERE singleton;
     INSERT INTO users (id, email, employee) VALUES
@@ -205,7 +206,7 @@ test('the PostgreSQL upgrade preserves read-only sharing without opting write ap
   `)
   await expect(checkDatabase(pool)).rejects.toThrow('requires an offline upgrade')
   expect(await migrateDatabase(pool)).toBe(true)
-  expect(await checkDatabase(pool)).toMatchObject({ schema_version: 2 })
+  expect(await checkDatabase(pool)).toMatchObject({ schema_version: 3 })
   expect(
     await db.all('SELECT client_id, audience FROM oauth_app_registrations ORDER BY client_id'),
   ).toEqual([
@@ -223,4 +224,32 @@ test('the PostgreSQL upgrade preserves read-only sharing without opting write ap
   ).toEqual({
     audience: 'owner',
   })
+})
+
+test('the device flow migration preserves schema 2 applications and grants', async () => {
+  await using target = await testDatabase()
+  const { pool, db } = target
+  await pool.query(`
+    DROP TABLE oauth_device_grants, oauth_device_verification_limits;
+    UPDATE portal_database SET schema_version=2 WHERE singleton;
+    INSERT INTO users (id, email, employee) VALUES (17, 'owner@zixiaolabs.com', 1);
+    INSERT INTO sessions VALUES ('owner-session', 17, 9999999999);
+    INSERT INTO oauth_app_registrations
+      (client_id, client_hash, owner_id, name, redirect_uris, scopes, audience)
+    VALUES ('docs', 'docs-hash', 17, 'Docs', '["https://example.org/callback"]', 'docs:read', 'owner');
+    INSERT INTO mcp_grants VALUES
+      ('docs-owner', 'hash', 'owner-session', 'docs-hash', 'resource', 'uri', NULL, 9999999999, 'docs:read');
+  `)
+  await expect(checkDatabase(pool)).rejects.toThrow('schema 2 requires an offline upgrade')
+  expect(await migrateDatabase(pool)).toBe(true)
+  expect(await checkDatabase(pool)).toMatchObject({ schema_version: 3 })
+  expect(
+    await db.one('SELECT client_id, redirect_uris, audience FROM oauth_app_registrations'),
+  ).toEqual({
+    client_id: 'docs',
+    redirect_uris: '["https://example.org/callback"]',
+    audience: 'owner',
+  })
+  expect(await db.one('SELECT flow_id FROM mcp_grants')).toEqual({ flow_id: 'docs-owner' })
+  expect(await db.all('SELECT device_hash FROM oauth_device_grants')).toEqual([])
 })

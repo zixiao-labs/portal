@@ -3,7 +3,14 @@ import { Link, getRouteApi } from '@tanstack/react-router'
 import { Button, TextField } from '@zixiao-labs/ui-kits-react'
 import { useEffect, useState, type FormEvent } from 'react'
 import logo from '../../assets/zixiao-logo-2.svg?url'
-import { oauthScopeLabels, type OAuthConsent, type OAuthScope } from '../oauth-app-info'
+import {
+  oauthConsentPath,
+  oauthDeviceVerifyPath,
+  oauthScopeLabels,
+  type OAuthConsent,
+  type OAuthScope,
+} from '../oauth-app-info'
+import type { DeviceLogin } from '../routes/login'
 import { requestJson, userMessage } from './request'
 
 const oauthErrors = {
@@ -14,21 +21,88 @@ const oauthErrors = {
   suspended: '此账户已停用，请联系管理员。',
 }
 
-const mcpConsentPath = '/api/mcp/oauth/consent'
 const approveLabels: Record<OAuthScope, string> = {
   'docs:read': '允许读取文档',
   'oauth:apps': '允许管理应用',
   'docs:repositories': '允许管理发布权限',
 }
 
+const deviceTitles: Record<DeviceLogin, string> = {
+  verify: '输入设备码',
+  approved: '设备授权已批准',
+  denied: '设备授权已拒绝',
+}
+
 const loginRoute = getRouteApi('/login')
 
 export function LoginRoute() {
-  const { error, mcp } = loginRoute.useSearch()
-  return <LoginPage key={mcp ? 'mcp' : 'login'} oauthError={error} mcp={mcp} />
+  const { error, mcp, device } = loginRoute.useSearch()
+  return (
+    <LoginPage
+      key={device ?? (mcp ? 'mcp' : 'login')}
+      oauthError={error}
+      mcp={!device && mcp}
+      device={device}
+    />
+  )
 }
 
-function LoginPage({ oauthError, mcp }: { oauthError?: string; mcp?: boolean }) {
+function DeviceVerification() {
+  const [userCode, setUserCode] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (busy) return
+    setBusy(true)
+    setError('')
+    try {
+      await requestJson(oauthDeviceVerifyPath, 'POST', { userCode })
+      window.location.assign('/login?mcp=true')
+    } catch (err) {
+      setError(userMessage(err))
+      setBusy(false)
+    }
+  }
+
+  return (
+    <form className="form-stack" onSubmit={submit}>
+      <TextField
+        label="设备码"
+        description="只输入你刚刚在自己设备上看到的代码。"
+        placeholder="XXXXX-XXXXX"
+        isRequired
+        value={userCode}
+        onChange={(value) => {
+          setUserCode(value)
+          setError('')
+        }}
+        isInvalid={Boolean(error)}
+        errorMessage={error}
+        inputProps={{
+          maxLength: 32,
+          autoCapitalize: 'characters',
+          autoComplete: 'off',
+          spellCheck: false,
+        }}
+      />
+      <Button type="submit" variant="solid" disabled={busy}>
+        {busy ? '正在验证…' : '继续'}
+      </Button>
+    </form>
+  )
+}
+
+function LoginPage({
+  oauthError,
+  mcp,
+  device,
+}: {
+  oauthError?: string
+  mcp?: boolean
+  device?: DeviceLogin
+}) {
   const [email, setEmail] = useState('')
   const [code, setCode] = useState('')
   const [sent, setSent] = useState(false)
@@ -39,7 +113,7 @@ function LoginPage({ oauthError, mcp }: { oauthError?: string; mcp?: boolean }) 
   useEffect(() => {
     if (!mcp) return
     const controller = new AbortController()
-    void requestJson<OAuthConsent>(mcpConsentPath, 'GET', undefined, controller.signal)
+    void requestJson<OAuthConsent>(oauthConsentPath, 'GET', undefined, controller.signal)
       .then(setConsent)
       .catch((err: unknown) => {
         if (!controller.signal.aborted) setConsentError(userMessage(err))
@@ -82,8 +156,18 @@ function LoginPage({ oauthError, mcp }: { oauthError?: string; mcp?: boolean }) 
         </div>
         <section className="login-surface" aria-labelledby="login-title">
           <div className="login-content">
-            <h1 id="login-title">{mcp ? '授权 OAuth 应用' : '登录门户'}</h1>
-            {mcp ? (
+            <h1 id="login-title">
+              {device ? deviceTitles[device] : mcp ? '授权 OAuth 应用' : '登录门户'}
+            </h1>
+            {device === 'verify' ? (
+              <DeviceVerification />
+            ) : device ? (
+              <p className="login-lede">
+                {device === 'approved'
+                  ? '返回设备，客户端会自动完成连接。'
+                  : '返回设备。如需连接，请在客户端重新发起授权。'}
+              </p>
+            ) : mcp ? (
               <>
                 {consentError ? (
                   <p className="error" role="alert">
@@ -117,17 +201,21 @@ function LoginPage({ oauthError, mcp }: { oauthError?: string; mcp?: boolean }) 
                         ))}
                       </div>
                       <div>
-                        <dt>回调地址</dt>
+                        <dt>{consent.userCode ? '设备码' : '回调地址'}</dt>
                         <dd>
-                          <bdi className="oauth-code">{consent.redirectUri}</bdi>
+                          <bdi className="oauth-code">
+                            {consent.userCode ?? consent.redirectUri}
+                          </bdi>
                         </dd>
                       </div>
                     </dl>
                     {consent.stage === 'approve' ? (
-                      <form method="post" action={mcpConsentPath} className="form-stack">
+                      <form method="post" action={oauthConsentPath} className="form-stack">
                         <input type="hidden" name="id" value={consent.id} />
                         <p className="muted oauth-consent-hint">
-                          核对回调地址，只批准你刚刚发起的连接。
+                          {consent.userCode
+                            ? '核对设备上显示的代码，只批准你刚刚发起的连接。'
+                            : '核对回调地址，只批准你刚刚发起的连接。'}
                         </p>
                         <Button type="submit" name="decision" value="approve" variant="solid">
                           {consent.scopes.length === 1
@@ -170,7 +258,7 @@ function LoginPage({ oauthError, mcp }: { oauthError?: string; mcp?: boolean }) 
                 )}
               </>
             )}
-            {(!mcp || (consent && consent.stage !== 'approve')) && (
+            {!device && (!mcp || (consent && consent.stage !== 'approve')) && (
               <form
                 id="work-email"
                 onSubmit={submit}

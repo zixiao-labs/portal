@@ -28,13 +28,14 @@ export default createServerEntry({
     const response = await render(request, options)
     const privateArea = /^\/(?:account|admin)(?:\/|$)/.test(url.pathname)
     const login = /^\/login\/?$/.test(url.pathname)
-    const mcpLogin = login && url.searchParams.get('mcp') === 'true'
+    const oauthLogin =
+      login && (url.searchParams.get('mcp') === 'true' || url.searchParams.has('device'))
     const emailVerification = login && url.searchParams.get('verifyEmail') === 'true'
     if (privateArea || login) response.headers.set('Cache-Control', 'private, no-store')
-    if (privateArea || mcpLogin || emailVerification) {
+    if (privateArea || oauthLogin || emailVerification) {
       response.headers.set('X-Robots-Tag', 'noindex')
     }
-    if (privateArea || mcpLogin) {
+    if (privateArea || oauthLogin) {
       response.headers.set('Content-Security-Policy', "frame-ancestors 'none'")
       response.headers.set('Referrer-Policy', 'same-origin')
     }

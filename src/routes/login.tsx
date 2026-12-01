@@ -2,15 +2,22 @@ import { createFileRoute, lazyRouteComponent, redirect } from '@tanstack/react-r
 import { canonicalOrigin } from '../deployment.mjs'
 import { getLoginSessionState } from '../login-session'
 
+export type DeviceLogin = 'verify' | 'approved' | 'denied'
+
 export const Route = createFileRoute('/login')({
-  validateSearch: (search): { error?: string; mcp?: true; verifyEmail?: true } => ({
+  validateSearch: (
+    search,
+  ): { error?: string; mcp?: true; verifyEmail?: true; device?: DeviceLogin } => ({
     ...(typeof search.error === 'string' ? { error: search.error } : {}),
     ...(search.mcp === true ? { mcp: true } : {}),
     ...(search.verifyEmail === true ? { verifyEmail: true } : {}),
+    ...(search.device === 'verify' || search.device === 'approved' || search.device === 'denied'
+      ? { device: search.device }
+      : {}),
   }),
   beforeLoad: async ({ search }) => {
     // MCP consent handles its own session checks, and admins can verify an existing session.
-    if (search.mcp) return
+    if (search.mcp || search.device) return
     const state = await getLoginSessionState()
     if (state === 'signed-out' || (search.verifyEmail && state === 'email-required')) return
     throw redirect({ to: '/account', replace: true, statusCode: 302 })
@@ -22,7 +29,9 @@ export const Route = createFileRoute('/login')({
         name: 'description',
         content: '登录紫霄实验室门户。支持 GitHub 登录，以及面向紫霄实验室员工的工作邮箱验证。',
       },
-      ...(match.search.mcp ? [{ name: 'robots', content: 'noindex, nofollow' }] : []),
+      ...(match.search.mcp || match.search.device
+        ? [{ name: 'robots', content: 'noindex, nofollow' }]
+        : []),
     ],
     links: [{ rel: 'canonical', href: `${canonicalOrigin}/login` }],
   }),

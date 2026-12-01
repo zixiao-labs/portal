@@ -8,6 +8,7 @@ import nodemailer, { type SendMailOptions } from 'nodemailer'
 import { chromium, type Browser, type Page } from 'playwright'
 import { PNG } from 'pngjs'
 import { servePortal } from '../../scripts/http.mjs'
+import { deviceGrantType } from '../../src/oauth-app-info'
 import { hash, opaque } from '../../src/server/http'
 import { renderArticle, replaceCollection } from '../../src/server/publish'
 import { newSession } from '../../src/server/session'
@@ -830,6 +831,118 @@ test('MCP authorization returns to the client after work-email verification and 
     })
     expect(exchange.status).toBe(200)
     expect(await exchange.json()).toMatchObject({ scope: 'docs:read oauth:apps docs:repositories' })
+  } finally {
+    await page.close()
+    mail.mockRestore()
+    vi.unstubAllEnvs()
+  }
+})
+
+test('OAuth Device Flow registers without a callback and authorizes a CLI from a mobile browser', async () => {
+  const page = await browser!.newPage({
+    viewport: { width: 375, height: 812 },
+    colorScheme: 'light',
+    reducedMotion: 'reduce',
+  })
+  const oauth = `${origin}/api/mcp/oauth`
+  const appsApi = `${origin}/api/account/oauth-apps`
+  let emailCode: string | undefined
+  const mail = vi.spyOn(nodemailer, 'createTransport').mockReturnValue({
+    async sendMail(message: SendMailOptions) {
+      expect(message.to).toBe(admin.email)
+      emailCode = String(message.text).match(/\d{6}/)?.[0]
+    },
+  })
+  vi.stubEnv('SMTP_HOST', 'smtp.example.org')
+  vi.stubEnv('SMTP_USER', 'portal@example.org')
+  vi.stubEnv('SMTP_PASSWORD', 'fake-browser-test-password')
+  try {
+    const ownerSession = await newSession(new Request(origin), admin, 'email')
+    await page.context().addCookies([
+      {
+        name: 'portal_session',
+        value: ownerSession.split(';')[0].split('=')[1],
+        url: origin,
+        httpOnly: true,
+      },
+    ])
+    await page.goto(`${origin}/account/oauth-apps`)
+    await page.getByRole('button', { name: '注册应用' }).click()
+    await page.getByLabel('应用名称').fill('Handbook CLI')
+    const registration = page.waitForResponse(
+      (response) => response.url() === appsApi && response.status() === 201,
+    )
+    await page.getByRole('button', { name: '确认注册' }).click()
+    const { clientId, redirectUris } = await (await registration).json()
+    expect(redirectUris).toEqual([])
+    await page
+      .getByRole('listitem')
+      .filter({ hasText: 'Handbook CLI' })
+      .getByText('无（仅设备码授权）')
+      .waitFor()
+
+    const start = await fetch(`${oauth}/device/code`, {
+      method: 'POST',
+      body: new URLSearchParams({ client_id: clientId }),
+    })
+    expect(start.status).toBe(200)
+    const { device_code, user_code, verification_uri, interval } = await start.json()
+    const earliestPoll = Date.now() + interval * 1000
+    await page.context().clearCookies()
+    const verify = await page.goto(verification_uri)
+    expect(verify?.headers()['x-robots-tag']).toBe('noindex')
+    expect(verify?.headers()['content-security-policy']).toContain("frame-ancestors 'none'")
+    const code = page.getByLabel('设备码', { exact: true })
+    await code.waitFor()
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(375)
+    await screenshot(page, 'oauth-device-verify-mobile')
+    await code.fill('wrong')
+    await code.press('Enter')
+    await page.getByText('设备码无效或已过期。', { exact: false }).waitFor()
+    await code.fill(user_code)
+    await code.press('Enter')
+    await page.getByText(user_code, { exact: true }).waitFor()
+    await page.getByLabel('工作邮箱').fill(admin.email)
+    await page.getByRole('button', { name: '发送验证码' }).click()
+    const emailInput = page.getByLabel('验证码')
+    await emailInput.waitFor()
+    expect(emailCode).toMatch(/^\d{6}$/)
+    await emailInput.fill(emailCode!)
+    await page.getByRole('button', { name: '验证并登录' }).click()
+    const approve = page.getByRole('button', { name: '允许读取文档' })
+    await approve.waitFor()
+    const displayedCode = page.getByText(user_code, { exact: true })
+    await displayedCode.waitFor()
+    expect(await page.getByText('回调地址', { exact: true }).count()).toBe(0)
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(375)
+    // The real code was checked above. Keep random glyphs out of the pixel baseline.
+    await displayedCode.evaluate((value) => {
+      value.textContent = '75D3E-ZW78Q'
+    })
+    await screenshot(page, 'oauth-device-consent-mobile')
+    await approve.click()
+    await page.getByRole('heading', { name: '设备授权已批准' }).waitFor()
+    expect(page.url()).toBe(`${origin}/login?device=approved`)
+
+    await delay(Math.max(0, earliestPoll - Date.now()))
+    const token = await fetch(`${oauth}/token`, {
+      method: 'POST',
+      body: new URLSearchParams({
+        grant_type: deviceGrantType,
+        client_id: clientId,
+        device_code,
+      }),
+    })
+    expect(token.status).toBe(200)
+    const { access_token, scope } = await token.json()
+    expect(scope).toBe('docs:read')
+    expect(
+      (
+        await fetch(`${origin}/api/mcp`, {
+          headers: { Authorization: `Bearer ${access_token}` },
+        })
+      ).status,
+    ).toBe(405) // Authenticated non-streaming GET; anonymous returns 401.
   } finally {
     await page.close()
     mail.mockRestore()

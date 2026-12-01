@@ -55,7 +55,7 @@ Nasti 2.11 的 Start 热更新暂时关闭；源文件变化后重新加载浏�
 
 [Verify portal](.github/workflows/verify.yml) 在 PR 和 `main` 上运行 CI。仅当 `zixiao-labs/portal` 的 `main` 通过检查并主动启用 CD 后，才会构建对应提交的 Docker 镜像并经 SSH 发送给服务器，不需要镜像仓库或 PAT。容器只发布到 `127.0.0.1:3000`。部署检查 `/login` 和读取 PostgreSQL 的 `/sitemap.xml`。日常部署失败会恢复上一版 PostgreSQL 容器，但不会回退数据库。首次 SQLite 切换必须先在维护窗口通过阿里云 Workbench 备份，见[切换手册](deploy/database-cutover.md)；切换后失败不会自动重启 SQLite 旧版。公网 HTTPS 单独检查，证书或代理故障不会触发应用回滚。
 
-已有 PostgreSQL schema 1 的实例须先按[数据库升级步骤](deploy/production-data.md#从-postgresql-schema-1-升级)停机迁移，再启动支持 OAuth 授权对象的版本。本地已有数据库使用 `pnpm db:migrate`，不要重新运行 `pnpm db:setup`。
+已有 PostgreSQL schema 1 或 2 的实例须先按[数据库升级步骤](deploy/production-data.md#从-postgresql-schema-1-或-2-升级)停机迁移，再启动支持 OAuth Device Flow 的版本。本地已有数据库使用 `pnpm db:migrate`，不要重新运行 `pnpm db:setup`。
 
 ### 从 Delta 自助上线
 
