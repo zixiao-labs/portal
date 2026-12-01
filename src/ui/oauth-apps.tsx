@@ -235,7 +235,7 @@ export function OAuthAppsPage() {
     await act(async () => {
       const app = await requestJson<OAuthApp>(oauthAppsPath, 'POST', {
         name,
-        redirectUris: [redirectUri.trim()],
+        redirectUris: redirectUri.trim() ? [redirectUri.trim()] : [],
         scopes,
         audience,
       })
@@ -324,12 +324,11 @@ export function OAuthAppsPage() {
                 inputProps={{ maxLength: 80 }}
               />
               <TextField
-                label="回调地址"
+                label="回调地址（可选）"
                 type="url"
-                isRequired
                 value={redirectUri}
                 onChange={setRedirectUri}
-                description="填写客户端提供的完整 HTTPS 或本地回环地址"
+                description="仅使用设备码授权时留空；否则填写完整的 HTTPS 或本地回环地址。"
                 inputProps={{ maxLength: 512, autoCapitalize: 'none', spellCheck: false }}
               />
               <AudienceChoices value={audience} onChange={setAudience} disabled={busy} />
@@ -397,6 +396,7 @@ export function OAuthAppsPage() {
                           <bdi className="oauth-code">{uri}</bdi>
                         </dd>
                       ))}
+                      {app.redirectUris.length === 0 && <dd>无（仅设备码授权）</dd>}
                     </div>
                   </dl>
                   <div className="oauth-actions">
@@ -470,7 +470,7 @@ export function OAuthAppsPage() {
                   {confirmation.remove ? '取消应用注册' : '清除授权 Token'}
                 </h2>
                 <p className="oauth-confirm-copy" id="oauth-dialog-description">
-                  <bdi>{confirmation.app.name}</bdi> 的现有 Token 和已批准的授权码将立即失效。
+                  <bdi>{confirmation.app.name}</bdi> 的现有 Token 和已批准的授权请求将立即失效。
                   {confirmation.remove
                     ? '此 Client ID 也将失效。'
                     : 'Client ID 保持不变，可以再次授权。'}

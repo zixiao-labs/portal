@@ -15,6 +15,9 @@ export const oauthAudienceLabels: Record<OAuthAudience, string> = {
 }
 
 export const oauthAppsPath = '/api/account/oauth-apps'
+export const oauthConsentPath = '/api/mcp/oauth/consent'
+export const oauthDeviceVerifyPath = '/api/mcp/oauth/device/verify'
+export const deviceGrantType = 'urn:ietf:params:oauth:grant-type:device_code'
 
 export type OAuthApp = {
   clientId: string
@@ -30,5 +33,5 @@ export type OAuthApps = { apps: OAuthApp[]; allowedScopes: OAuthScope[] }
 export type OAuthConsent = {
   appName: string
   scopes: OAuthScope[]
-  redirectUri: string
-} & ({ stage: 'approve'; id: string; email: string } | { stage: 'work-email' | 'sign-in' })
+} & ({ redirectUri: string; userCode?: never } | { redirectUri?: never; userCode: string }) &
+  ({ stage: 'approve'; id: string; email: string } | { stage: 'work-email' | 'sign-in' })

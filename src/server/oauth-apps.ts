@@ -63,7 +63,7 @@ export const appRegistration = z.object({
     .min(1)
     .max(80)
     .regex(/^[^\p{Cc}\p{Cf}]+$/u),
-  redirectUris: z.array(z.string().max(512).refine(validRedirect)).min(1).max(5),
+  redirectUris: z.array(z.string().max(512).refine(validRedirect)).max(5).default([]),
   scopes: oauthScopeSet.optional(),
   scope: z.enum(oauthScopes).optional(), // Legacy single-scope registration input.
   audience: z.enum(oauthAudiences).default(defaultOAuthAudience),
@@ -146,7 +146,7 @@ export async function registerOAuthApp(db: Database, actor: Actor, input: unknow
   if (!parsed.success || !requested || (legacy && parsed.data.scopes))
     throw new HttpError(
       400,
-      '请填写有效的应用名称、权限、授权对象和回调地址（1 至 5 个 HTTPS 或本地回环地址）。',
+      '请填写有效的应用名称、权限和授权对象。回调地址可留空，或填写最多 5 个 HTTPS 或本地回环地址。',
     )
   const { name, redirectUris: uris, audience } = parsed.data
   const scopes = canonicalScopes(requested)
@@ -217,18 +217,24 @@ export async function updateOAuthAppSettings(
       [scopeText, audience, app.client_id],
     )
     await db.query('DELETE FROM mcp_grants WHERE client_hash=$1', [app.client_hash])
+    await db.query('DELETE FROM oauth_device_grants WHERE client_hash=$1', [app.client_hash])
   }
   return { clientId, scopes, audience, changed }
 }
 
 export async function clearOAuthTokens(db: Database, actor: Actor, clientId: string) {
   const app = await ownedApp(db, actor, clientId)
+  const time = Math.floor(Date.now() / 1000)
   const result = await db.query(
     `DELETE FROM mcp_grants
     WHERE client_hash=$1 AND credential_hash IS NOT NULL AND expires>$2`,
-    [app.client_hash, Math.floor(Date.now() / 1000)],
+    [app.client_hash, time],
   )
-  return { clientId, revoked: result.rowCount ?? 0 }
+  const device = await db.query(
+    `DELETE FROM oauth_device_grants WHERE client_hash=$1 AND decision='approve' AND expires>$2`,
+    [app.client_hash, time],
+  )
+  return { clientId, revoked: (result.rowCount ?? 0) + (device.rowCount ?? 0) }
 }
 
 export async function unregisterOAuthApp(db: Database, actor: Actor, clientId: string) {
