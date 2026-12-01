@@ -37,8 +37,9 @@ export async function writeTransaction(pool, operation) {
   }
 }
 
-// Version 1. Future schema changes must be applied explicitly before deploying.
-const schema = `
+const schemaVersion = 2
+// The original schema is also the staging format for historical SQLite imports.
+const initialSchema = `
   CREATE TABLE portal_database (
     singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
     schema_version integer NOT NULL CHECK (schema_version > 0),
@@ -116,6 +117,18 @@ const schema = `
   CREATE INDEX oauth_consumed_flows_expiry ON oauth_consumed_flows(expires);
 `
 
+async function addOAuthAudience(client) {
+  await client.query(`
+    ALTER TABLE oauth_app_registrations ADD COLUMN audience text NOT NULL
+      DEFAULT 'owner' CHECK (audience IN ('owner', 'all'));
+    -- Keep read-only apps shareable. Never opt a write-capable app in on its owner's behalf.
+    UPDATE oauth_app_registrations SET audience = 'all' WHERE scopes = 'docs:read';
+    DELETE FROM mcp_grants g USING oauth_app_registrations a, sessions s
+      WHERE g.client_hash = a.client_hash AND g.session_hash = s.hash
+        AND a.audience = 'owner' AND s.user_id <> a.owner_id;
+  `)
+}
+
 export async function initializeDatabase(pool, backupSha = null, importRows = async () => {}) {
   return writeTransaction(pool, async (client) => {
     const { rows } = await client.query(`
@@ -124,22 +137,46 @@ export async function initializeDatabase(pool, backupSha = null, importRows = as
     `)
     if (rows.length)
       throw new Error('Target PostgreSQL schema is not empty; refusing to overwrite it.')
-    await client.query(schema)
+    await client.query(initialSchema)
     await importRows(client)
+    await addOAuthAudience(client)
     await client.query(
       `
       INSERT INTO portal_database(schema_version, document_version, sqlite_backup_sha256)
-      VALUES (1, $1, $2)
+      VALUES ($1, $2, $3)
     `,
-      [randomUUID(), backupSha],
+      [schemaVersion, randomUUID(), backupSha],
     )
   })
 }
 
-export async function checkDatabase(db) {
+async function databaseStatus(db) {
   const { rows } = await db.query(`
     SELECT schema_version, sqlite_backup_sha256 FROM portal_database WHERE singleton
   `)
-  if (rows[0]?.schema_version !== 1) throw new Error('Unsupported Portal database schema.')
   return rows[0]
+}
+
+export async function migrateDatabase(pool) {
+  return writeTransaction(pool, async (client) => {
+    const version = (await databaseStatus(client))?.schema_version
+    if (version === schemaVersion) return false
+    if (version !== 1) throw new Error('Unsupported Portal database schema.')
+    await addOAuthAudience(client)
+    await client.query('UPDATE portal_database SET schema_version=$1 WHERE singleton', [
+      schemaVersion,
+    ])
+    return true
+  })
+}
+
+export async function checkDatabase(db) {
+  const status = await databaseStatus(db)
+  if (status?.schema_version === 1)
+    throw new Error(
+      'Portal database schema 1 requires an offline upgrade: node scripts/db.mjs migrate',
+    )
+  if (status?.schema_version !== schemaVersion)
+    throw new Error('Unsupported Portal database schema.')
+  return status
 }

@@ -1,22 +1,34 @@
-import { checkDatabase, createPool, initializeDatabase } from '../src/server/database.mjs'
+import {
+  checkDatabase,
+  createPool,
+  initializeDatabase,
+  migrateDatabase,
+} from '../src/server/database.mjs'
 
 const [command, path, ...rest] = process.argv.slice(2)
 let pool
 try {
   if (
     rest.length ||
-    (['setup', 'check', 'check-import'].includes(command)
+    (['setup', 'migrate', 'check', 'check-import'].includes(command)
       ? path !== undefined
       : !['import-sqlite', 'cutover'].includes(command) || !path)
   ) {
     throw new Error(
-      'Usage: node scripts/db.mjs setup|check|check-import|import-sqlite <backup>|cutover <backup>',
+      'Usage: node scripts/db.mjs setup|migrate|check|check-import|import-sqlite <backup>|cutover <backup>',
     )
   }
   pool = createPool()
   if (command === 'setup') {
     await initializeDatabase(pool)
     console.log('Initialized empty PostgreSQL schema.')
+  } else if (command === 'migrate') {
+    const changed = await migrateDatabase(pool)
+    console.log(
+      changed
+        ? 'Upgraded Portal PostgreSQL schema.'
+        : 'Portal PostgreSQL schema is already current.',
+    )
   } else if (command === 'check' || command === 'check-import') {
     const status = await checkDatabase(pool)
     if (command === 'check-import' && !status.sqlite_backup_sha256)

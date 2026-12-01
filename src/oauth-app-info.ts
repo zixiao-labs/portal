@@ -6,6 +6,14 @@ export const oauthScopeLabels: Record<OAuthScope, string> = {
   'docs:repositories': '管理仓库文档发布权限',
 }
 
+export const oauthAudiences = ['owner', 'all'] as const
+export type OAuthAudience = (typeof oauthAudiences)[number]
+export const defaultOAuthAudience: OAuthAudience = 'owner'
+export const oauthAudienceLabels: Record<OAuthAudience, string> = {
+  owner: '仅自己可用',
+  all: '所有账户可授权',
+}
+
 export const oauthAppsPath = '/api/account/oauth-apps'
 
 export type OAuthApp = {
@@ -13,6 +21,7 @@ export type OAuthApp = {
   name: string
   redirectUris: string[]
   scopes: OAuthScope[]
+  audience: OAuthAudience
   activeTokens: number
 }
 
@@ -22,4 +31,4 @@ export type OAuthConsent = {
   appName: string
   scopes: OAuthScope[]
   redirectUri: string
-} & ({ stage: 'approve'; id: string } | { stage: 'work-email' | 'sign-in' })
+} & ({ stage: 'approve'; id: string; email: string } | { stage: 'work-email' | 'sign-in' })

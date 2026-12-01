@@ -13,6 +13,7 @@
     "build": "nasti build",
     "start": "node --env-file-if-exists=.env scripts/start.mjs",
     "db:setup": "node --env-file-if-exists=.env scripts/db.mjs setup",
+    "db:migrate": "node --env-file-if-exists=.env scripts/db.mjs migrate",
     "db:import-sqlite": "node --env-file-if-exists=.env scripts/db.mjs import-sqlite",
     "smtp:check": "node --env-file-if-exists=.env scripts/check-smtp.mjs",
     "typecheck": "tsc --noEmit",

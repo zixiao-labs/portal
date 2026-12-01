@@ -844,7 +844,7 @@ test('OAuth apps register, share read-only consent with a GitHub visitor and rev
     reducedMotion: 'reduce',
   })
   const visitor = await browser!.newPage({
-    viewport: { width: 390, height: 844 },
+    viewport: { width: 375, height: 812 },
     colorScheme: 'light',
     reducedMotion: 'reduce',
   })
@@ -893,6 +893,12 @@ test('OAuth apps register, share read-only consent with a GitHub visitor and rev
     await page.getByRole('button', { name: '注册应用' }).click()
     const readLabel = '搜索和读取公开文档'
     const manageLabel = '管理自己的 OAuth 应用'
+    const privateLabel = '仅自己可用'
+    const sharingLabel = '所有账户可授权'
+    const ownerOnly = page.getByRole('radio', { name: privateLabel })
+    expect(await ownerOnly.isChecked()).toBe(true)
+    await ownerOnly.press('ArrowDown')
+    expect(await page.getByRole('radio', { name: sharingLabel }).isChecked()).toBe(true)
     expect(await page.getByRole('checkbox', { name: readLabel }).isChecked()).toBe(true)
     await page.getByText(manageLabel, { exact: true }).click()
     await screenshot(page, 'oauth-registration-desktop')
@@ -902,33 +908,38 @@ test('OAuth apps register, share read-only consent with a GitHub visitor and rev
     await page.getByRole('button', { name: '确认注册' }).click()
     await page.getByRole('alert').filter({ hasText: '回调地址' }).waitFor()
     expect(await page.getByLabel('应用名称').inputValue()).toBe('Handbook reader')
+    expect(await page.getByRole('radio', { name: sharingLabel }).isChecked()).toBe(true)
     await redirect.fill(callback)
     const registration = page.waitForResponse(
       (response) => response.url() === appsApi && response.status() === 201,
     )
     await page.getByRole('button', { name: '确认注册' }).click()
-    const { clientId } = await (await registration).json()
+    const { clientId, audience } = await (await registration).json()
+    expect(audience).toBe('all')
     const row = page.getByRole('listitem').filter({ hasText: 'Handbook reader' })
     await row.getByText(clientId, { exact: true }).waitFor()
+    await row.getByText(sharingLabel, { exact: true }).waitFor()
     expect(await row.getByText(manageLabel, { exact: true }).count()).toBe(1)
 
     await mockGithubAuthorization(visitor)
     const verifier = opaque()
-    await visitor.goto(
+    const authorize = (codeVerifier: string) =>
       `${oauth}/authorize?${new URLSearchParams({
         client_id: clientId,
         redirect_uri: callback,
         response_type: 'code',
-        code_challenge: hash(verifier),
+        code_challenge: hash(codeVerifier),
         code_challenge_method: 'S256',
         scope: 'docs:read',
-      })}`,
-    )
+      })}`
+    await visitor.goto(authorize(verifier))
     await visitor.getByRole('link', { name: '使用 GitHub 登录' }).click()
     const approve = visitor.getByRole('button', { name: '允许读取文档' })
     await approve.waitFor()
     expect(await visitor.getByText('Handbook reader', { exact: true }).count()).toBe(1)
+    expect(await visitor.getByText('reader@example.org', { exact: true }).count()).toBe(1)
     expect(await visitor.getByText(manageLabel, { exact: true }).count()).toBe(0)
+    expect(await visitor.evaluate(() => document.documentElement.scrollWidth)).toBe(375)
     await screenshot(visitor, 'oauth-read-consent-mobile')
     await approve.click()
     await visitor.waitForURL((url) => url.pathname === '/docs' && url.searchParams.has('code'))
@@ -976,10 +987,10 @@ test('OAuth apps register, share read-only consent with a GitHub visitor and rev
     await row.getByText('0 个有效 Token').waitFor()
     expect((await auth()).status).toBe(401)
 
-    const edit = row.getByRole('button', { name: '修改权限' })
+    const edit = row.getByRole('button', { name: '修改授权设置' })
     await edit.click()
-    const editor = page.getByRole('dialog', { name: '修改应用权限' })
-    const save = editor.getByRole('button', { name: '保存权限' })
+    const editor = page.getByRole('dialog', { name: '修改授权设置' })
+    const save = editor.getByRole('button', { name: '保存设置' })
     const read = editor.getByRole('checkbox', { name: readLabel })
     const manage = editor.getByRole('checkbox', { name: manageLabel })
     expect(await save.isDisabled()).toBe(true)
@@ -989,15 +1000,24 @@ test('OAuth apps register, share read-only consent with a GitHub visitor and rev
     await read.press('Space')
     expect(await save.isDisabled()).toBe(true)
     await read.press('Space')
+    const shared = editor.getByRole('radio', { name: sharingLabel })
+    expect(await shared.isChecked()).toBe(true)
+    await shared.press('ArrowUp')
+    expect(await editor.getByRole('radio', { name: privateLabel }).isChecked()).toBe(true)
     await screenshot(page, 'oauth-edit-permissions-mobile-dark')
     await save.click()
-    await page.getByRole('status').filter({ hasText: '已保存权限' }).waitFor()
+    await page.getByRole('status').filter({ hasText: '已保存授权设置' }).waitFor()
     await editor.waitFor({ state: 'hidden' })
     expect(await edit.evaluate((button) => document.activeElement === button)).toBe(true)
     expect(await row.getByText(manageLabel, { exact: true }).count()).toBe(0)
     await page.reload()
     await row.getByText(clientId, { exact: true }).waitFor()
+    await row.getByText(privateLabel, { exact: true }).waitFor()
     expect(await row.getByText(manageLabel, { exact: true }).count()).toBe(0)
+
+    await visitor.goto(authorize(opaque()))
+    await visitor.getByRole('alert').filter({ hasText: '仅注册者可授权' }).waitFor()
+    expect(await approve.count()).toBe(0)
 
     await row.getByRole('button', { name: '取消注册' }).click()
     await page.getByRole('button', { name: '确认取消注册' }).click()

@@ -102,6 +102,14 @@ function LoginPage({ oauthError, mcp }: { oauthError?: string; mcp?: boolean }) 
                           <bdi>{consent.appName}</bdi>
                         </dd>
                       </div>
+                      {consent.stage === 'approve' && (
+                        <div>
+                          <dt>授权账户</dt>
+                          <dd>
+                            <bdi>{consent.email}</bdi>
+                          </dd>
+                        </div>
+                      )}
                       <div>
                         <dt>请求权限</dt>
                         {consent.scopes.map((scope) => (

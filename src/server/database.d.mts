@@ -10,6 +10,7 @@ export function initializeDatabase(
   backupSha?: string | null,
   importRows?: (client: PoolClient) => Promise<void>,
 ): Promise<void>
+export function migrateDatabase(pool: Pool): Promise<boolean>
 export function checkDatabase(
   db: Pick<Pool, 'query'>,
 ): Promise<{ schema_version: number; sqlite_backup_sha256: string | null }>

@@ -7,13 +7,13 @@ import { HttpError, json } from './http'
 import { mcpAccess, mcpChallenge, mcpPath } from './mcp-auth'
 import {
   appRegistration,
-  appScopeUpdate,
+  appSettingsUpdate,
   clearOAuthTokens,
   clientIdFormat,
   listOAuthApps,
   registerOAuthApp,
   unregisterOAuthApp,
-  updateOAuthAppScopes,
+  updateOAuthAppSettings,
 } from './oauth-apps'
 import { registerRepository, unregisterRepository } from './repositories'
 import { findDocument, searchDocuments, store, type Database, type User } from './store'
@@ -133,7 +133,7 @@ export async function mcp(request: Request, origin: string) {
       'register_oauth_app',
       {
         description:
-          'Register a public PKCE OAuth application under your employee account. Returns its public Client ID, not a token. The browser must still authorize token issuance.',
+          'Register a PKCE OAuth application under your employee account. Defaults to owner-only authorization; use audience "all" to let other users authorize as themselves. Returns a public Client ID, not a token.',
         inputSchema: appRegistration.shape,
         annotations: {
           readOnlyHint: false,
@@ -148,8 +148,8 @@ export async function mcp(request: Request, origin: string) {
       'update_oauth_app_scopes',
       {
         description:
-          'Replace the allowed scopes of an OAuth application you own. Keeps the Client ID. A change invalidates all its tokens, codes and pending authorizations, including this MCP connection if affected.',
-        inputSchema: { clientId, ...appScopeUpdate.shape },
+          'Replace the allowed scopes and optionally the authorization audience of an OAuth application you own. Keeps the Client ID. A change invalidates all its tokens, codes and pending authorizations, including this connection if affected.',
+        inputSchema: { clientId, ...appSettingsUpdate.shape },
         annotations: {
           readOnlyHint: false,
           destructiveHint: true,
@@ -158,7 +158,7 @@ export async function mcp(request: Request, origin: string) {
         },
       },
       (input) =>
-        write('oauth:apps', (tx, user) => updateOAuthAppScopes(tx, user, input.clientId, input)),
+        write('oauth:apps', (tx, user) => updateOAuthAppSettings(tx, user, input.clientId, input)),
     )
     server.registerTool(
       'clear_oauth_app_tokens',
