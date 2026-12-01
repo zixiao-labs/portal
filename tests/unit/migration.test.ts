@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { importSqlite } from '../../scripts/import-sqlite.mjs'
 import { verifiedEmailUser } from '../../src/server/auth'
-import { checkDatabase } from '../../src/server/database.mjs'
+import { checkDatabase, migrateDatabase } from '../../src/server/database.mjs'
 import { findDocument } from '../../src/server/store'
 import { testDatabase } from '../database'
 
@@ -60,7 +60,7 @@ test('imports historical accounts, documents and replay records without losing b
       publish_runs: 1,
     })
     expect(await checkDatabase(pool)).toMatchObject({
-      schema_version: 1,
+      schema_version: 2,
       sqlite_backup_sha256: sha256,
     })
     expect(await db.all('SELECT * FROM users ORDER BY id')).toEqual([
@@ -166,6 +166,7 @@ test('migration preserves existing OAuth registrations but discards grants witho
       name: 'My App',
       redirect_uris: '["https://example.org/callback"]',
       scopes: 'oauth:apps',
+      audience: 'owner',
       scope_revision: 0,
     })
     expect(
@@ -183,4 +184,43 @@ test('migration preserves existing OAuth registrations but discards grants witho
   } finally {
     await rm(dir, { force: true, recursive: true })
   }
+})
+
+test('the PostgreSQL upgrade preserves read-only sharing without opting write apps in', async () => {
+  await using target = await testDatabase()
+  const { pool, db } = target
+  await pool.query(`
+    ALTER TABLE oauth_app_registrations DROP COLUMN audience;
+    UPDATE portal_database SET schema_version=1 WHERE singleton;
+    INSERT INTO users (id, email, employee) VALUES
+      (17, 'owner@zixiaolabs.com', 1), (18, 'reader@example.org', 0);
+    INSERT INTO sessions VALUES ('owner-session', 17, 9999999999), ('visitor-session', 18, 9999999999);
+    INSERT INTO oauth_app_registrations (client_id, client_hash, owner_id, name, redirect_uris, scopes)
+    VALUES ('docs', 'docs-hash', 17, 'Docs', '["https://example.org/callback"]', 'docs:read'),
+           ('mixed', 'mixed-hash', 17, 'Mixed', '["https://example.org/callback"]', 'docs:read oauth:apps');
+    INSERT INTO mcp_grants VALUES
+      ('docs-visitor', 'hash-1', 'visitor-session', 'docs-hash', 'resource', 'uri', NULL, 9999999999, 'docs:read'),
+      ('mixed-owner', 'hash-2', 'owner-session', 'mixed-hash', 'resource', 'uri', NULL, 9999999999, 'oauth:apps'),
+      ('mixed-visitor', 'hash-3', 'visitor-session', 'mixed-hash', 'resource', 'uri', 'pkce', 9999999999, 'docs:read');
+  `)
+  await expect(checkDatabase(pool)).rejects.toThrow('requires an offline upgrade')
+  expect(await migrateDatabase(pool)).toBe(true)
+  expect(await checkDatabase(pool)).toMatchObject({ schema_version: 2 })
+  expect(
+    await db.all('SELECT client_id, audience FROM oauth_app_registrations ORDER BY client_id'),
+  ).toEqual([
+    { client_id: 'docs', audience: 'all' },
+    { client_id: 'mixed', audience: 'owner' },
+  ])
+  expect(await db.all('SELECT flow_id FROM mcp_grants ORDER BY flow_id')).toEqual([
+    { flow_id: 'docs-visitor' },
+    { flow_id: 'mixed-owner' },
+  ])
+  await db.query("UPDATE oauth_app_registrations SET audience='owner' WHERE client_id='docs'")
+  expect(await migrateDatabase(pool)).toBe(false)
+  expect(
+    await db.one("SELECT audience FROM oauth_app_registrations WHERE client_id='docs'"),
+  ).toEqual({
+    audience: 'owner',
+  })
 })

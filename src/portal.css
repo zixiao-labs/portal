@@ -390,7 +390,8 @@ h2 {
 .oauth-form > button {
   justify-self: start;
 }
-.oauth-scope .zx-checkbox {
+.oauth-scope .zx-checkbox,
+.oauth-audience .zx-radio {
   min-height: 44px;
 }
 .oauth-list {

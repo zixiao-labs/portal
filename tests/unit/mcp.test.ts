@@ -5,11 +5,16 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import type { OAuthTokens } from '@modelcontextprotocol/sdk/shared/auth.js'
 import { decodeJwt, jwtVerify, SignJWT } from 'jose'
 import { createHmac } from 'node:crypto'
-import { oauthAppsPath, type OAuthApp, type OAuthScope } from '../../src/oauth-app-info'
+import {
+  oauthAppsPath,
+  type OAuthApp,
+  type OAuthAudience,
+  type OAuthScope,
+} from '../../src/oauth-app-info'
 import { api } from '../../src/server/api'
 import { verifiedEmailUser } from '../../src/server/auth'
 import { hash, opaque } from '../../src/server/http'
-import { mcpMetadata } from '../../src/server/mcp-auth'
+import { mcpAccess, mcpMetadata } from '../../src/server/mcp-auth'
 import { newSession } from '../../src/server/session'
 import { canPublish, store } from '../../src/server/store'
 import { testDatabase } from '../database'
@@ -64,7 +69,11 @@ function cookieFrom(response: Response) {
   return response.headers.get('set-cookie')!.split(';')[0]
 }
 
-async function registerApp(cookie: string, appScopes: OAuthScope | OAuthScope[] = scope) {
+async function registerApp(
+  cookie: string,
+  appScopes: OAuthScope | OAuthScope[] = scope,
+  audience?: OAuthAudience,
+) {
   const registration = await request(
     oauthAppsPath,
     jsonBody(
@@ -72,6 +81,7 @@ async function registerApp(cookie: string, appScopes: OAuthScope | OAuthScope[] 
         name: 'Handbook client',
         redirectUris: [callback],
         ...(Array.isArray(appScopes) ? { scopes: appScopes } : { scope: appScopes }),
+        audience,
       },
       cookie,
     ),
@@ -536,7 +546,12 @@ test('employee apps share one lifecycle between the account API and MCP; visitor
     ).toBe(400)
   }
 
-  const app = await registerApp(owner, 'docs:read')
+  expect(
+    (await request(oauthAppsPath, jsonBody({ ...registration, audience: 'unknown' }, owner)))
+      .status,
+  ).toBe(400)
+  const app = await registerApp(owner, 'docs:read', 'all')
+  expect(app.audience).toBe('all')
   const path = `${oauthAppsPath}/${app.clientId}`
   const flow = await startFlow({}, app)
   expect(
@@ -546,6 +561,7 @@ test('employee apps share one lifecycle between the account API and MCP; visitor
   ).toMatchObject({ stage: 'sign-in', appName: app.name, scopes: ['docs:read'] })
   const first = await tokenFor(app, visitor)
   const second = await tokenFor(app, colleague)
+  expect(await mcpAccess(first, resource)).toMatchObject({ user: { email: 'reader@example.org' } })
   const client = await connect(first)
   try {
     const db = store()
@@ -639,7 +655,9 @@ test('employee apps share one lifecycle between the account API and MCP; visitor
     ).toMatchObject({ isError: true })
     expect(
       await control.callTool({ name: 'register_oauth_app', arguments: registration }),
-    ).toMatchObject({ structuredContent: { scopes: ['docs:read'], activeTokens: 0 } })
+    ).toMatchObject({
+      structuredContent: { scopes: ['docs:read'], audience: 'owner', activeTokens: 0 },
+    })
     const other = await registerApp(colleague, 'docs:read')
     expect(
       await control.callTool({
@@ -697,7 +715,7 @@ test('authorization and MCP tools use the approved subset, not the app allowlist
   const owner = await browserSession(adminEmail)
   const githubOwner = await browserSession(adminEmail, 'github')
   const visitor = await browserSession('subset-reader@example.org', 'github')
-  const app = await registerApp(owner, ['oauth:apps', 'docs:read'])
+  const app = await registerApp(owner, ['oauth:apps', 'docs:read'], 'all')
   expect(app.scopes).toEqual(['docs:read', 'oauth:apps'])
 
   for (const scope of ['', 'docs:read docs:repositories']) {
@@ -769,12 +787,18 @@ test('owners can replace app scopes without replacing the client ID or reusing o
   expect(await (await update(['oauth:apps', 'docs:read'])).json()).toEqual({
     clientId,
     scopes: app.scopes,
+    audience: app.audience,
     changed: false,
   })
   expect((await request(resource, { headers: bearer(token) })).status).toBe(405)
 
   const updated = ['oauth:apps'] satisfies OAuthScope[]
-  expect(await (await update(updated)).json()).toEqual({ clientId, scopes: updated, changed: true })
+  expect(await (await update(updated)).json()).toEqual({
+    clientId,
+    scopes: updated,
+    audience: app.audience,
+    changed: true,
+  })
   expect((await request(resource, { headers: bearer(token) })).status).toBe(401)
   expect(await (await exchangeCode(approved, code)).json()).toMatchObject({
     error: 'invalid_grant',
@@ -807,4 +831,129 @@ test('owners can replace app scopes without replacing the client ID or reusing o
   } finally {
     await control.close()
   }
+})
+
+test('an all-accounts app authorizes a non-owner employee only as their own account', async () => {
+  const owner = await browserSession('sharing-owner@zixiaolabs.com')
+  const colleagueEmail = 'sharing-colleague@zixiaolabs.com'
+  const colleague = await browserSession(colleagueEmail)
+  const githubColleague = await browserSession(colleagueEmail, 'github')
+  const app = await registerApp(owner, 'oauth:apps', 'all')
+  const ownApp = await registerApp(colleague, 'docs:read')
+  const flow = await startFlow({}, app)
+  const headers = (cookie: string) => ({
+    cookie: `${cookie}; ${cookieFrom(flow.pending)}`,
+    origin,
+  })
+  expect(
+    await (await request(`${oauth}/consent`, { headers: headers(githubColleague) })).json(),
+  ).toMatchObject({ stage: 'work-email' })
+  expect(
+    (await request(`${oauth}/consent`, form({ decision: 'approve' }, headers(githubColleague))))
+      .status,
+  ).toBe(403)
+  expect(
+    await (await request(`${oauth}/consent`, { headers: headers(colleague) })).json(),
+  ).toMatchObject({
+    stage: 'approve',
+    email: colleagueEmail,
+  })
+
+  const control = await connect(await tokenFor(app, colleague))
+  try {
+    expect(await control.callTool({ name: 'list_oauth_apps' })).toMatchObject({
+      structuredContent: { apps: [{ clientId: ownApp.clientId }] },
+    })
+    const edit = (clientId: string, audience: OAuthAudience) =>
+      control.callTool({
+        name: 'update_oauth_app_scopes',
+        arguments: { clientId, scopes: ['docs:read'], audience },
+      })
+    expect(await edit(app.clientId, 'owner')).toMatchObject({ isError: true })
+    expect(await edit(ownApp.clientId, 'all')).toMatchObject({
+      structuredContent: { clientId: ownApp.clientId, audience: 'all', changed: true },
+    })
+  } finally {
+    await control.close()
+  }
+
+  const adminApp = await registerApp(await browserSession(adminEmail), scope, 'all')
+  const adminFlow = await startFlow({}, adminApp)
+  expect(
+    (
+      await request(`${oauth}/consent`, {
+        headers: { cookie: `${colleague}; ${cookieFrom(adminFlow.pending)}` },
+      })
+    ).status,
+  ).toBe(403)
+})
+
+test('switching an app to owner-only invalidates existing authorization and blocks other accounts', async () => {
+  const owner = await browserSession('private-owner@zixiaolabs.com')
+  const visitor = await browserSession('private-reader@example.org', 'github')
+  const colleague = await browserSession('private-colleague@zixiaolabs.com')
+  const app = await registerApp(owner, 'docs:read', 'all')
+  const { clientId, scopes } = app
+  const token = await tokenFor(app, visitor)
+  const approved = await startFlow({}, app)
+  const code = (await approve(approved.pending, visitor)).get('code')!
+  const pending = await startFlow({}, app)
+  const headersFor = (pending: Response, cookie: string) => ({
+    cookie: `${cookie}; ${cookieFrom(pending)}`,
+    origin,
+  })
+  const pendingHeaders = headersFor(pending.pending, visitor)
+  const { id } = await (await request(`${oauth}/consent`, { headers: pendingHeaders })).json()
+  expect(id).toBeDefined()
+
+  const update = (body: object, actor = owner) =>
+    request(`${oauthAppsPath}/${clientId}`, {
+      ...jsonBody({ scopes, ...body }, actor),
+      method: 'PATCH',
+    })
+  expect((await update({ audience: 'unknown' })).status).toBe(400)
+  expect((await update({ audience: 'owner' }, colleague)).status).toBe(404)
+  expect(await (await update({})).json()).toEqual({
+    clientId,
+    scopes,
+    audience: 'all',
+    changed: false,
+  })
+  expect((await request(resource, { headers: bearer(token) })).status).toBe(405)
+  expect(await (await update({ audience: 'owner' })).json()).toEqual({
+    clientId,
+    scopes,
+    audience: 'owner',
+    changed: true,
+  })
+  expect((await request(resource, { headers: bearer(token) })).status).toBe(401)
+  expect(await (await exchangeCode(approved, code)).json()).toMatchObject({
+    error: 'invalid_grant',
+  })
+  expect(
+    (await request(`${oauth}/consent`, form({ id, decision: 'approve' }, pendingHeaders))).status,
+  ).toBe(409)
+  expect(await (await request(oauthAppsPath, { headers: { cookie: owner } })).json()).toMatchObject(
+    {
+      apps: [{ clientId, scopes, redirectUris: [callback], audience: 'owner', activeTokens: 0 }],
+    },
+  )
+
+  const privateFlow = await startFlow({}, app)
+  const { id: ownerApproval } = await (
+    await request(`${oauth}/consent`, { headers: headersFor(privateFlow.pending, owner) })
+  ).json()
+  expect(ownerApproval).toBeDefined()
+  for (const cookie of [visitor, colleague]) {
+    const headers = headersFor(privateFlow.pending, cookie)
+    expect((await request(`${oauth}/consent`, { headers })).status).toBe(403)
+    expect(
+      (await request(`${oauth}/consent`, form({ id: ownerApproval, decision: 'approve' }, headers)))
+        .status,
+    ).toBe(403)
+  }
+  const ownerToken = await tokenFor(app, owner)
+  expect(await mcpAccess(ownerToken, resource)).toMatchObject({
+    user: { email: 'private-owner@zixiaolabs.com' },
+  })
 })

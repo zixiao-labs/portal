@@ -1,12 +1,23 @@
 import { ArrowLeft } from '@gravity-ui/icons'
 import { Link } from '@tanstack/react-router'
-import { Button, Checkbox, CheckboxGroup, TextField } from '@zixiao-labs/ui-kits-react'
+import {
+  Button,
+  Checkbox,
+  CheckboxGroup,
+  Radio,
+  RadioGroup,
+  TextField,
+} from '@zixiao-labs/ui-kits-react'
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react'
 import {
+  defaultOAuthAudience,
   oauthAppsPath,
+  oauthAudienceLabels,
+  oauthAudiences,
   oauthScopeLabels,
   type OAuthApp,
   type OAuthApps,
+  type OAuthAudience,
   type OAuthScope,
 } from '../oauth-app-info'
 import { requestJson, RequestError, userMessage } from './request'
@@ -40,9 +51,39 @@ function ScopeChoices({
   )
 }
 
-type ScopeUpdate = Pick<OAuthApp, 'clientId' | 'scopes'> & { changed: boolean }
+function AudienceChoices({
+  value,
+  onChange,
+  disabled,
+}: {
+  value: OAuthAudience
+  onChange: (audience: OAuthAudience) => void
+  disabled: boolean
+}) {
+  return (
+    <RadioGroup
+      className="oauth-audience"
+      label="授权对象"
+      description="Token 代表授权时登录的账户，不会继承应用注册者的权限。"
+      value={value}
+      onChange={(selected) => {
+        const audience = oauthAudiences.find((option) => option === selected)
+        if (audience) onChange(audience)
+      }}
+      isDisabled={disabled}
+    >
+      {oauthAudiences.map((audience) => (
+        <Radio key={audience} value={audience}>
+          {oauthAudienceLabels[audience]}
+        </Radio>
+      ))}
+    </RadioGroup>
+  )
+}
 
-function ScopeEditor({
+type SettingsUpdate = Pick<OAuthApp, 'clientId' | 'scopes' | 'audience'> & { changed: boolean }
+
+function AppSettingsEditor({
   app,
   allowedScopes,
   onSave,
@@ -50,17 +91,20 @@ function ScopeEditor({
 }: {
   app: OAuthApp
   allowedScopes: OAuthScope[]
-  onSave: (result: ScopeUpdate) => void
+  onSave: (result: SettingsUpdate) => void
   onClose: () => void
 }) {
   const dialog = useRef<HTMLDialogElement>(null)
   const [scopes, setScopes] = useState(() =>
     app.scopes.filter((scope) => allowedScopes.includes(scope)),
   )
+  const [audience, setAudience] = useState(app.audience)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const changed =
-    scopes.length !== app.scopes.length || scopes.some((scope) => !app.scopes.includes(scope))
+    audience !== app.audience ||
+    scopes.length !== app.scopes.length ||
+    scopes.some((scope) => !app.scopes.includes(scope))
 
   useLayoutEffect(() => {
     dialog.current?.showModal()
@@ -72,9 +116,14 @@ function ScopeEditor({
     setBusy(true)
     setError('')
     try {
-      const result = await requestJson<ScopeUpdate>(`${oauthAppsPath}/${app.clientId}`, 'PATCH', {
-        scopes,
-      })
+      const result = await requestJson<SettingsUpdate>(
+        `${oauthAppsPath}/${app.clientId}`,
+        'PATCH',
+        {
+          scopes,
+          audience,
+        },
+      )
       dialog.current?.close()
       onSave(result)
     } catch (err) {
@@ -96,12 +145,13 @@ function ScopeEditor({
         if (busy) event.preventDefault()
       }}
     >
-      <h2 id="oauth-edit-title">修改应用权限</h2>
+      <h2 id="oauth-edit-title">修改授权设置</h2>
       <p className="oauth-confirm-copy" id="oauth-edit-description">
         <bdi>{app.name}</bdi> 的 Client ID 保持不变。修改后，现有
         Token、授权码和待批准的授权请求将失效，客户端需要重新授权。
       </p>
       <form className="form-stack" onSubmit={save}>
+        <AudienceChoices value={audience} onChange={setAudience} disabled={busy} />
         <ScopeChoices
           allowedScopes={allowedScopes}
           value={scopes}
@@ -123,7 +173,7 @@ function ScopeEditor({
             返回
           </Button>
           <Button type="submit" variant="solid" disabled={busy || !changed || scopes.length === 0}>
-            {busy ? '正在保存…' : '保存权限'}
+            {busy ? '正在保存…' : '保存设置'}
           </Button>
         </div>
       </form>
@@ -142,6 +192,7 @@ export function OAuthAppsPage() {
   const [name, setName] = useState('')
   const [redirectUri, setRedirectUri] = useState('')
   const [scopes, setScopes] = useState<OAuthScope[]>(['docs:read'])
+  const [audience, setAudience] = useState<OAuthAudience>(defaultOAuthAudience)
   const [editing, setEditing] = useState<OAuthApp>()
   const [confirmation, setConfirmation] = useState<{ app: OAuthApp; remove: boolean }>()
   const registerButton = useRef<HTMLButtonElement>(null)
@@ -186,11 +237,13 @@ export function OAuthAppsPage() {
         name,
         redirectUris: [redirectUri.trim()],
         scopes,
+        audience,
       })
       setData((current) => current && { ...current, apps: [app, ...current.apps] })
       setName('')
       setRedirectUri('')
       setScopes(['docs:read'])
+      setAudience(defaultOAuthAudience)
       setShowForm(false)
       registerButton.current?.focus()
       setStatus(`已注册 ${app.name}。请将 Client ID 填入客户端，再发起授权。`)
@@ -279,6 +332,7 @@ export function OAuthAppsPage() {
                 description="填写客户端提供的完整 HTTPS 或本地回环地址"
                 inputProps={{ maxLength: 512, autoCapitalize: 'none', spellCheck: false }}
               />
+              <AudienceChoices value={audience} onChange={setAudience} disabled={busy} />
               <ScopeChoices
                 allowedScopes={data.allowedScopes}
                 value={scopes}
@@ -321,6 +375,10 @@ export function OAuthAppsPage() {
                   </div>
                   <dl>
                     <div>
+                      <dt>授权对象</dt>
+                      <dd>{oauthAudienceLabels[app.audience]}</dd>
+                    </div>
+                    <div>
                       <dt>权限</dt>
                       {app.scopes.map((scope) => (
                         <dd key={scope}>{oauthScopeLabels[scope]}</dd>
@@ -352,7 +410,7 @@ export function OAuthAppsPage() {
                         setEditing(app)
                       }}
                     >
-                      修改权限
+                      修改授权设置
                     </Button>
                     <Button
                       variant="outline"
@@ -374,23 +432,28 @@ export function OAuthAppsPage() {
             </ul>
           )}
           {editing && (
-            <ScopeEditor
+            <AppSettingsEditor
               app={editing}
               allowedScopes={data.allowedScopes}
               onClose={() => setEditing(undefined)}
-              onSave={({ clientId, scopes, changed }) => {
+              onSave={({ clientId, scopes, audience, changed }) => {
                 setData(
                   (current) =>
                     current && {
                       ...current,
                       apps: current.apps.map((app) =>
                         app.clientId === clientId
-                          ? { ...app, scopes, activeTokens: changed ? 0 : app.activeTokens }
+                          ? {
+                              ...app,
+                              scopes,
+                              audience,
+                              activeTokens: changed ? 0 : app.activeTokens,
+                            }
                           : app,
                       ),
                     },
                 )
-                setStatus(changed ? '已保存权限。客户端需要重新授权。' : '应用权限未更改。')
+                setStatus(changed ? '已保存授权设置。客户端需要重新授权。' : '授权设置未更改。')
               }}
             />
           )}

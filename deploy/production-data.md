@@ -55,3 +55,17 @@ docker compose exec redis redis-cli --user portal --askpass ping
 这里的服务名只在同一台主机的专用 Docker 网络里解析。连接不经过宿主机端口；若以后迁到另一台主机，不要沿用这个 URL 或网络配置，请改用私网与 TLS。
 
 **如果是现有 SQLite 门户，不要运行 `db:setup` 或手工建表。** 初始化密码不会停机；完成后按[切换手册](database-cutover.md)停写、备份并导入。数据库容器的生命周期独立于 Portal 发布；不要使用 `docker compose down -v`，并为 PostgreSQL 单独配置定期备份。
+
+## 从 PostgreSQL schema 1 升级
+
+OAuth 应用的授权对象需要 PostgreSQL schema 2。新安装和 SQLite 导入直接使用 schema 2，无需此步骤。现有 schema 1 的部署预检会拒绝启动新版，不会自动修改数据库。
+
+1. 安排维护窗口，停止所有连接目标数据库的旧版 Portal 实例，并备份 PostgreSQL。不要用旧版 Portal 访问迁移后的数据库。
+2. 使用**新版**镜像、同一份部署环境文件和数据网络，执行 `node scripts/db.mjs migrate`。例如（`revision` 是新版镜像的 Git 提交 SHA）：
+
+   ```sh
+   docker run --rm --pull never --network zixiao-portal-backend \
+     --env-file /path/to/portal.env "zixiao-portal:$revision" node scripts/db.mjs migrate
+   ```
+
+3. 启动或重新执行新版部署。迁移保留 Client ID 和回调地址；原有仅含 `docs:read` 的应用继续向所有账户开放，含写权限的应用改为仅注册者可用，其非注册者授权失效。切回 schema 1 的旧镜像需要恢复升级前备份；镜像回滚不会回滚数据库。

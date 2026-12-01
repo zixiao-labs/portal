@@ -240,32 +240,37 @@ async function consent(request: Request, origin: string) {
     const app = await availableApp(pending.client_hash, db)
     if (!app) throw new HttpError(403, '此 OAuth 应用已不可用。')
     if (app.scope_revision !== pending.scope_revision)
-      throw new HttpError(409, '应用权限已更改。请返回客户端重新发起授权。')
+      throw new HttpError(409, '应用授权设置已更改。请返回客户端重新发起授权。')
     return app
   }
   const current = await session(request)
   const app = await pendingApp()
   const emailRequired = requiresWorkEmail(scopes)
-  if (current && !canAuthorizeApp(current.user, app, scopes))
+  if (current && !canAuthorizeApp(current.user, app, scopes)) {
+    if (app.audience === 'owner' && current.user.id !== app.owner_id)
+      throw new HttpError(403, '此应用仅注册者可授权。请切换到注册此应用的账户后重试。')
     throw new HttpError(403, '当前账户不能授权此应用。')
-  const consentId =
+  }
+  const approval =
     current && (!emailRequired || current.byEmail)
-      ? hash(`${pending.jti}:${current.tokenHash}`)
+      ? {
+          stage: 'approve',
+          id: hash(`${pending.jti}:${current.tokenHash}`),
+          email: current.user.email,
+        }
       : undefined
   if (request.method === 'GET') {
     return json({
       appName: app.name,
       scopes,
       redirectUri: pending.redirect_uri,
-      ...(consentId
-        ? { stage: 'approve', id: consentId }
-        : { stage: emailRequired ? 'work-email' : 'sign-in' }),
+      ...(approval ?? { stage: emailRequired ? 'work-email' : 'sign-in' }),
     })
   }
-  if (!current || !consentId) throw new HttpError(403, '请先使用符合此应用权限要求的账户登录。')
+  if (!current || !approval) throw new HttpError(403, '请先使用符合此应用权限要求的账户登录。')
   const form = await readForm(request)
   const decision = one(form, 'decision')
-  if (one(form, 'id') !== consentId || (decision !== 'approve' && decision !== 'deny'))
+  if (one(form, 'id') !== approval.id || (decision !== 'approve' && decision !== 'deny'))
     throw new HttpError(400, '授权请求已更改。请返回 MCP 客户端重新连接。')
 
   const code = decision === 'approve' ? opaque() : undefined

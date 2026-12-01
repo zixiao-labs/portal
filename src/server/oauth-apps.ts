@@ -1,5 +1,13 @@
 import { z } from 'zod'
-import { oauthAppsPath, oauthScopes, type OAuthApp, type OAuthScope } from '../oauth-app-info'
+import {
+  defaultOAuthAudience,
+  oauthAppsPath,
+  oauthAudiences,
+  oauthScopes,
+  type OAuthApp,
+  type OAuthAudience,
+  type OAuthScope,
+} from '../oauth-app-info'
 import { isConfiguredAdmin } from './admin'
 import { isEmployeeEmail } from './auth'
 import { hash, HttpError, json, opaque, readJson } from './http'
@@ -58,8 +66,12 @@ export const appRegistration = z.object({
   redirectUris: z.array(z.string().max(512).refine(validRedirect)).min(1).max(5),
   scopes: oauthScopeSet.optional(),
   scope: z.enum(oauthScopes).optional(), // Legacy single-scope registration input.
+  audience: z.enum(oauthAudiences).default(defaultOAuthAudience),
 })
-export const appScopeUpdate = z.object({ scopes: oauthScopeSet })
+export const appSettingsUpdate = z.object({
+  scopes: oauthScopeSet,
+  audience: z.enum(oauthAudiences).optional(),
+})
 
 export type RegisteredApp = {
   client_id: string
@@ -68,6 +80,7 @@ export type RegisteredApp = {
   name: string
   redirect_uris: string
   scopes: string
+  audience: OAuthAudience
   scope_revision: number
 }
 
@@ -107,9 +120,9 @@ export function appAllowsScopes(app: RegisteredApp, scopes: OAuthScope[]) {
 
 export function canAuthorizeApp(user: Actor, app: RegisteredApp, scopes: OAuthScope[]) {
   return (
+    (app.audience === 'all' || user.id === app.owner_id) &&
     appAllowsScopes(app, scopes) &&
-    canUseScopes(user, scopes) &&
-    (!requiresWorkEmail(scopes) || user.id === app.owner_id)
+    canUseScopes(user, scopes)
   )
 }
 
@@ -119,6 +132,7 @@ function describeApp(app: RegisteredApp, activeTokens = 0): OAuthApp {
     name: app.name,
     redirectUris: redirectUris(app),
     scopes: appScopes(app),
+    audience: app.audience,
     activeTokens,
   }
 }
@@ -132,9 +146,9 @@ export async function registerOAuthApp(db: Database, actor: Actor, input: unknow
   if (!parsed.success || !requested || (legacy && parsed.data.scopes))
     throw new HttpError(
       400,
-      '请填写有效的应用名称、权限和回调地址（1 至 5 个 HTTPS 或本地回环地址）。',
+      '请填写有效的应用名称、权限、授权对象和回调地址（1 至 5 个 HTTPS 或本地回环地址）。',
     )
-  const { name, redirectUris: uris } = parsed.data
+  const { name, redirectUris: uris, audience } = parsed.data
   const scopes = canonicalScopes(requested)
   if (!canUseScopes(actor, scopes)) throw new HttpError(403, '当前账户不能注册其中的某项权限。')
   const total = await db.one<{ total: number }>(
@@ -145,8 +159,9 @@ export async function registerOAuthApp(db: Database, actor: Actor, input: unknow
     throw new HttpError(409, '已达到 20 个 OAuth 应用的上限，请先取消不再使用的注册。')
   const clientId = `zxa_${opaque()}`
   const app = await db.one<RegisteredApp>(
-    `INSERT INTO oauth_app_registrations (client_id, client_hash, owner_id, name, redirect_uris, scopes)
-    VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
+    `INSERT INTO oauth_app_registrations
+      (client_id, client_hash, owner_id, name, redirect_uris, scopes, audience)
+    VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
     [
       clientId,
       hash(clientId),
@@ -154,6 +169,7 @@ export async function registerOAuthApp(db: Database, actor: Actor, input: unknow
       name,
       JSON.stringify([...new Set(uris)]),
       scopes.join(' '),
+      audience,
     ],
   )
   return describeApp(app!)
@@ -179,27 +195,30 @@ export async function listOAuthApps(actor: Actor) {
   }
 }
 
-export async function updateOAuthAppScopes(
+export async function updateOAuthAppSettings(
   db: Database,
   actor: Actor,
   clientId: string,
   input: unknown,
 ) {
   const app = await ownedApp(db, actor, clientId)
-  const parsed = appScopeUpdate.safeParse(input)
-  if (!parsed.success) throw new HttpError(400, '请选择至少一项有效权限。')
+  const parsed = appSettingsUpdate.safeParse(input)
+  if (!parsed.success) throw new HttpError(400, '请选择有效的授权对象和至少一项权限。')
   const scopes = canonicalScopes(parsed.data.scopes)
   if (!canUseScopes(actor, scopes)) throw new HttpError(403, '当前账户不能设置其中的某项权限。')
+  const audience = parsed.data.audience ?? app.audience
   const scopeText = scopes.join(' ')
-  const changed = scopeText !== app.scopes
+  const changed = scopeText !== app.scopes || audience !== app.audience
   if (changed) {
+    // The revision also binds pending consent to the app's authorization audience.
     await db.query(
-      'UPDATE oauth_app_registrations SET scopes=$1, scope_revision=scope_revision+1 WHERE client_id=$2',
-      [scopeText, app.client_id],
+      `UPDATE oauth_app_registrations
+      SET scopes=$1, audience=$2, scope_revision=scope_revision+1 WHERE client_id=$3`,
+      [scopeText, audience, app.client_id],
     )
     await db.query('DELETE FROM mcp_grants WHERE client_hash=$1', [app.client_hash])
   }
-  return { clientId, scopes, changed }
+  return { clientId, scopes, audience, changed }
 }
 
 export async function clearOAuthTokens(db: Database, actor: Actor, clientId: string) {
@@ -245,7 +264,7 @@ export async function oauthAppsApi(request: Request, path: string) {
   const [clientId, suffix, ...rest] = path.slice(oauthAppsPath.length + 1).split('/')
   if (request.method === 'PATCH' && clientIdFormat.test(clientId) && suffix === undefined) {
     const input = await readJson(request, 4096)
-    return write((tx, user) => updateOAuthAppScopes(tx, user, clientId, input))
+    return write((tx, user) => updateOAuthAppSettings(tx, user, clientId, input))
   }
   if (request.method === 'DELETE' && clientIdFormat.test(clientId) && !rest.length) {
     if (suffix === 'tokens') return write((tx, user) => clearOAuthTokens(tx, user, clientId))
