@@ -182,7 +182,7 @@ export async function listOAuthApps(actor: Actor) {
     `SELECT a.*, (
     SELECT count(*)::int FROM mcp_grants g JOIN sessions s ON s.hash=g.session_hash
     WHERE g.client_hash=a.client_hash AND g.credential_hash IS NOT NULL
-      AND g.code_challenge IS NULL AND g.expires>$1 AND s.expires>$1
+      AND g.code_challenge IS NULL AND GREATEST(g.expires, g.refresh_expires)>$1 AND s.expires>$1
       AND NOT EXISTS (SELECT 1 FROM suspended_users WHERE user_id=s.user_id)
   ) AS active_tokens FROM oauth_app_registrations a WHERE a.owner_id=$2 ORDER BY a.registration_order DESC`,
     [time, actor.id],
@@ -227,7 +227,7 @@ export async function clearOAuthTokens(db: Database, actor: Actor, clientId: str
   const time = Math.floor(Date.now() / 1000)
   const result = await db.query(
     `DELETE FROM mcp_grants
-    WHERE client_hash=$1 AND credential_hash IS NOT NULL AND expires>$2`,
+    WHERE client_hash=$1 AND credential_hash IS NOT NULL AND GREATEST(expires, refresh_expires)>$2`,
     [app.client_hash, time],
   )
   const device = await db.query(

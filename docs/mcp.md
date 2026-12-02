@@ -22,7 +22,7 @@ https://zixiaolabs.com/api/mcp
 
 Third-party clients can discover endpoints via `/.well-known/oauth-authorization-server`; the protected resource is exactly `https://zixiaolabs.com/api/mcp`. Send the browser to the authorization endpoint with `response_type=code`, `client_id`, exact `redirect_uri`, `state`, `resource`, `code_challenge` and `code_challenge_method=S256`. Set `scope` to a space-separated subset of the app's allowed scopes, such as `docs:read oauth:apps`. If omitted, the request includes all registered scopes. Use a fresh verifier and state per attempt and verify returned state before exchanging the code.
 
-Exchange the single-use code at the token endpoint using form fields `grant_type=authorization_code`, `code`, `client_id`, the same `redirect_uri`, `code_verifier` and `resource`. The response's space-separated `scope` lists what was approved for that token, not the full app registration. Send the credential only as `Authorization: Bearer <access_token>` to the Portal MCP resource. Client secrets, refresh tokens, and other Portal resources are not supported.
+Exchange the single-use code at the token endpoint using form fields `grant_type=authorization_code`, `code`, `client_id`, the same `redirect_uri`, `code_verifier` and `resource`. The response contains `access_token`, `refresh_token`, `token_type`, `expires_in` and the space-separated `scope` approved by the user, not the full app registration. Send only the access token as `Authorization: Bearer <access_token>` to the Portal MCP resource. Client secrets and other Portal resources are not supported.
 
 ### Device Flow (RFC 8628)
 
@@ -30,19 +30,25 @@ This works with existing Client IDs as well as apps registered without callback 
 
 1. POST to the metadata's `device_authorization_endpoint` (`/api/mcp/oauth/device/code`) with `client_id`, optional `scope` (all registered scopes if omitted), and optional `resource` (the exact Portal MCP URL). The response contains `device_code`, `user_code`, `verification_uri`, `expires_in` (600 seconds) and `interval` (5 seconds).
 2. Show the user `verification_uri` and `user_code` only. Keep `device_code` private in the client. The user opens the verification page in any browser, enters the displayed code, then signs in if needed and explicitly approves or denies the request. Only enter a code shown by a device or client you just started yourself.
-3. After `interval` seconds, POST to `/api/mcp/oauth/token` with `grant_type=urn:ietf:params:oauth:grant-type:device_code`, `client_id`, `device_code` and optional `resource`. Keep polling at the current interval on `authorization_pending`; on `slow_down`, add 5 seconds to the interval for this and all subsequent waits. Stop on `access_denied`, `expired_token` or other errors. A successful response returns the same scope-limited bearer token as Authorization Code; the device grant cannot be exchanged again.
+3. After `interval` seconds, POST to `/api/mcp/oauth/token` with `grant_type=urn:ietf:params:oauth:grant-type:device_code`, `client_id`, `device_code` and optional `resource`. Keep polling at the current interval on `authorization_pending`; on `slow_down`, add 5 seconds to the interval for this and all subsequent waits. Stop on `access_denied`, `expired_token` or other errors. A successful response returns the same access and refresh token fields as Authorization Code; the device grant cannot be exchanged again.
+
+### Refresh an access token
+
+Access tokens last at most 30 minutes (`expires_in`). Before or after expiry, POST `application/x-www-form-urlencoded` to `/api/mcp/oauth/token` with `grant_type=refresh_token`, the latest `refresh_token` and the original `client_id`. If supplied, `resource` must be the exact Portal MCP URL. Omit `scope` to use the originally approved scopes, or request a subset for the new access token. This does not change the scopes granted to the replacement refresh token.
+
+Store both returned tokens together and replace the old pair on every successful refresh. Keep the refresh token private and send it only to the token or revocation endpoint, never as an MCP bearer. Refresh requests for the same authorization must run one at a time: reusing a rotated refresh token revokes the entire authorization, including the most recent pair. If refresh returns `invalid_grant`, start a new authorization. Refreshing does not extend the original Portal session (at most 7 days from sign-in).
 
 ### Token use and revocation
 
 Use a native client or your application's backend for token exchange and MCP requests; the Portal does not support direct cross-origin browser calls.
 
-Tokens last at most 30 minutes and cannot outlive the approving session. Disconnect a single credential through the OAuth revocation endpoint (form fields `token` and `client_id`) or sign out of the approving Portal session. In **OAuth 应用**, **清除 Token** invalidates current tokens, approved codes and approved device requests for the app without changing its Client ID. **取消注册** also permanently disables that Client ID. Removing privileges or suspending an account also blocks the corresponding access. No Portal browser cookie, CLI token, GitHub token, or GitHub Actions OIDC assertion is accepted as an MCP credential.
+Neither token can outlive the approving session. To disconnect a single authorization, POST its current access or refresh token to `/api/mcp/oauth/revoke` (form fields `token` and `client_id`); either revokes the entire pair. Signing out invalidates the authorizations tied to that session. In **OAuth 应用**, **清除 Token** invalidates the app's access and refresh tokens, approved codes and approved device requests without changing its Client ID. The active token count includes refreshable authorizations whose access token has expired. **取消注册** also permanently disables that Client ID. Removing privileges or suspending an account also blocks the corresponding access. No Portal browser cookie, CLI token, GitHub token, or GitHub Actions OIDC assertion is accepted as an MCP credential.
 
 To change an existing app's audience or allowed scopes, choose **修改授权设置** next to the app. Saving a change keeps the Client ID and callbacks but invalidates all tokens, approved codes and pending authorization requests for that app. Clients must start authorization again.
 
 When upgrading to audience settings, existing read-only apps stay open to all accounts. Apps registered with any write scope become owner-only unless their owners opt in to sharing. This also invalidates any existing non-owner grants for those apps, including grants for `docs:read` alone. App registrations and Client IDs are preserved.
 
-If upgrading from the older single-scope release, its pending requests, codes and tokens still require reauthorization.
+Access tokens issued before refresh support still work until expiry or revocation, but cannot be refreshed. Authorize again to receive a refresh token. If upgrading from the older single-scope release, its pending requests, codes and tokens still require reauthorization.
 
 ## Tools
 

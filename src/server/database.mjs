@@ -37,7 +37,7 @@ export async function writeTransaction(pool, operation) {
   }
 }
 
-const schemaVersion = 3
+const schemaVersion = 4
 // The original schema is also the staging format for historical SQLite imports.
 const initialSchema = `
   CREATE TABLE portal_database (
@@ -153,6 +153,23 @@ async function addOAuthDeviceFlow(client) {
   `)
 }
 
+async function addOAuthRefreshTokens(client) {
+  await client.query(`
+    ALTER TABLE mcp_grants
+      ADD COLUMN refresh_expires bigint,
+      ADD COLUMN refresh_scopes text,
+      ADD CHECK ((refresh_expires IS NULL) = (refresh_scopes IS NULL)),
+      ADD CHECK (refresh_expires IS NULL OR (code_challenge IS NULL AND refresh_expires >= expires));
+    CREATE TABLE oauth_refresh_tokens (
+      token_hash text PRIMARY KEY,
+      flow_id text NOT NULL REFERENCES mcp_grants(flow_id) ON DELETE CASCADE,
+      used boolean NOT NULL DEFAULT false
+    );
+    CREATE INDEX oauth_refresh_tokens_flow ON oauth_refresh_tokens(flow_id);
+    CREATE UNIQUE INDEX oauth_refresh_tokens_current ON oauth_refresh_tokens(flow_id) WHERE NOT used;
+  `)
+}
+
 export async function initializeDatabase(pool, backupSha = null, importRows = async () => {}) {
   return writeTransaction(pool, async (client) => {
     const { rows } = await client.query(`
@@ -165,6 +182,7 @@ export async function initializeDatabase(pool, backupSha = null, importRows = as
     await importRows(client)
     await addOAuthAudience(client)
     await addOAuthDeviceFlow(client)
+    await addOAuthRefreshTokens(client)
     await client.query(
       `
       INSERT INTO portal_database(schema_version, document_version, sqlite_backup_sha256)
@@ -186,9 +204,11 @@ export async function migrateDatabase(pool) {
   return writeTransaction(pool, async (client) => {
     const version = (await databaseStatus(client))?.schema_version
     if (version === schemaVersion) return false
-    if (version !== 1 && version !== 2) throw new Error('Unsupported Portal database schema.')
+    if (version !== 1 && version !== 2 && version !== 3)
+      throw new Error('Unsupported Portal database schema.')
     if (version === 1) await addOAuthAudience(client)
-    await addOAuthDeviceFlow(client)
+    if (version <= 2) await addOAuthDeviceFlow(client)
+    await addOAuthRefreshTokens(client)
     await client.query('UPDATE portal_database SET schema_version=$1 WHERE singleton', [
       schemaVersion,
     ])
@@ -198,7 +218,7 @@ export async function migrateDatabase(pool) {
 
 export async function checkDatabase(db) {
   const status = await databaseStatus(db)
-  if (status?.schema_version === 1 || status?.schema_version === 2)
+  if (status?.schema_version === 1 || status?.schema_version === 2 || status?.schema_version === 3)
     throw new Error(
       `Portal database schema ${status.schema_version} requires an offline upgrade: node scripts/db.mjs migrate`,
     )

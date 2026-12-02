@@ -48,9 +48,13 @@ const now = () => Math.floor(Date.now() / 1000)
 const proofFormat = /^[A-Za-z0-9_-]{43}$/
 const verifierFormat = /^[A-Za-z0-9._~-]{43,128}$/
 const tokenFormat = /^zxm_[A-Za-z0-9_-]{43}$/
+const refreshTokenFormat = /^zxr_[A-Za-z0-9_-]{43}$/
 // Older versions do not bind the granted subset to the credential. Never let
 // them accept these codes/tokens, even when rollback keeps the DB and secret.
-const credentialHash = (kind: 'code' | 'token' | 'device' | 'device-user', value: string) =>
+const credentialHash = (
+  kind: 'code' | 'token' | 'refresh' | 'device' | 'device-user',
+  value: string,
+) =>
   createHmac('sha256', config().secret)
     .update(`portal-oauth-v3-${kind}\0`)
     .update(value)
@@ -83,7 +87,7 @@ export function mcpMetadata(request: Request, path: string, origin: string) {
             revocation_endpoint: endpoint('revoke'),
             scopes_supported: oauthScopes,
             response_types_supported: ['code'],
-            grant_types_supported: ['authorization_code', deviceGrantType],
+            grant_types_supported: ['authorization_code', deviceGrantType, 'refresh_token'],
             code_challenge_methods_supported: ['S256'],
             token_endpoint_auth_methods_supported: ['none'],
             revocation_endpoint_auth_methods_supported: ['none'],
@@ -454,7 +458,7 @@ async function consent(request: Request, origin: string) {
     )
     if (!consumed.rowCount) throw new HttpError(409, '授权请求已处理。')
     if (!code) return
-    await tx.query('DELETE FROM mcp_grants WHERE expires<=$1', [time])
+    await pruneGrants(tx, time)
     await tx.query(
       `INSERT INTO mcp_grants
       (flow_id, credential_hash, session_hash, client_hash, resource, redirect_uri, code_challenge, expires, scopes)
@@ -484,20 +488,36 @@ async function consent(request: Request, origin: string) {
   return oauthRedirect(redirect.href, [setCookie(origin, name, '', 0)])
 }
 
-function mintToken(time: number, sessionExpires: string, scopes: OAuthScope[]) {
-  const token = `zxm_${opaque()}`
-  const expires = Math.min(time + tokenAge, Number(sessionExpires))
+function pruneGrants(db: Database, time: number) {
+  return db.query(
+    'DELETE FROM mcp_grants WHERE expires<=$1 AND (refresh_expires IS NULL OR refresh_expires<=$1)',
+    [time],
+  )
+}
+
+function mintTokens(time: number, limit: number, scopes: OAuthScope[]) {
+  const access = `zxm_${opaque()}`
+  const refresh = `zxr_${opaque()}`
+  const expires = Math.min(time + tokenAge, limit)
   return {
-    hash: credentialHash('token', token),
+    accessHash: credentialHash('token', access),
+    refreshHash: credentialHash('refresh', refresh),
     expires,
-    response: () =>
-      credentialResponse({
-        access_token: token,
-        token_type: 'Bearer',
-        expires_in: expires - time,
-        scope: scopes.join(' '),
-      }),
+    response: {
+      access_token: access,
+      refresh_token: refresh,
+      token_type: 'Bearer',
+      expires_in: expires - time,
+      scope: scopes.join(' '),
+    },
   }
+}
+
+function saveRefreshToken(db: Database, flowId: string, tokenHash: string) {
+  return db.query('INSERT INTO oauth_refresh_tokens (token_hash, flow_id) VALUES ($1, $2)', [
+    tokenHash,
+    flowId,
+  ])
 }
 
 async function exchangeDevice(form: URLSearchParams, origin: string) {
@@ -543,23 +563,82 @@ async function exchangeDevice(form: URLSearchParams, origin: string) {
       [device.session_hash, time],
     )
     if (!actor || !canAuthorizeApp(actor, app, scopes)) throw invalidDevice()
-    const token = mintToken(time, actor.expires, scopes)
-    await tx.query('DELETE FROM mcp_grants WHERE expires<=$1', [time])
+    const tokens = mintTokens(time, Number(actor.expires), scopes)
+    await pruneGrants(tx, time)
     await tx.query(
-      `INSERT INTO mcp_grants (flow_id, credential_hash, session_hash, client_hash, resource, redirect_uri, expires, scopes)
-       VALUES ($1, $2, $3, $4, $5, '', $6, $7)`,
+      `INSERT INTO mcp_grants
+       (flow_id, credential_hash, session_hash, client_hash, resource, redirect_uri,
+        expires, scopes, refresh_expires, refresh_scopes)
+       VALUES ($1, $2, $3, $4, $5, '', $6, $7, $8, $7)`,
       [
         device.device_hash,
-        token.hash,
+        tokens.accessHash,
         device.session_hash,
         app.client_hash,
         resource,
-        token.expires,
-        device.scopes,
+        tokens.expires,
+        tokens.response.scope,
+        actor.expires,
       ],
     )
+    await saveRefreshToken(tx, device.device_hash, tokens.refreshHash)
     await tx.query('DELETE FROM oauth_device_grants WHERE device_hash=$1', [device.device_hash])
-    return token.response()
+    return credentialResponse(tokens.response)
+  })
+}
+
+async function exchangeRefresh(form: URLSearchParams, origin: string) {
+  const resource = resourceFor(form, origin)
+  const clientId = one(form, 'client_id') ?? ''
+  const refresh = one(form, 'refresh_token')
+  const requested = one(form, 'scope')
+  const invalidRefresh = () => new OAuthError('invalid_grant', 'Invalid or expired refresh token.')
+  if (!refresh || !clientId) throw invalidRequest()
+  if (!refreshTokenFormat.test(refresh) || !clientIdFormat.test(clientId)) throw invalidRefresh()
+
+  return store().transaction(async (tx) => {
+    const time = now()
+    const app = await availableApp(hash(clientId), tx)
+    if (!app) throw invalidRefresh()
+    const tokenHash = credentialHash('refresh', refresh)
+    const grant = await tx.one<
+      Pick<User, 'id' | 'email' | 'employee'> & {
+        flow_id: string
+        refresh_scopes: string
+        refresh_expires: string
+        session_expires: string
+        used: boolean
+      }
+    >(
+      `SELECT g.flow_id, g.refresh_scopes, g.refresh_expires, s.expires AS session_expires,
+        r.used, u.id, u.email, u.employee
+      FROM oauth_refresh_tokens r JOIN mcp_grants g ON g.flow_id=r.flow_id
+        JOIN sessions s ON s.hash=g.session_hash JOIN users u ON u.id=s.user_id
+      WHERE r.token_hash=$1 AND g.client_hash=$2 AND g.resource=$3
+        AND g.refresh_expires>$4 AND s.expires>$4
+        AND NOT EXISTS (SELECT 1 FROM suspended_users WHERE user_id=u.id)`,
+      [tokenHash, app.client_hash, resource, time],
+    )
+    const approved = grant && parseOAuthScopes(grant.refresh_scopes)
+    if (!grant || !approved || !canAuthorizeApp(grant, app, approved)) throw invalidRefresh()
+    if (grant.used) {
+      // Reuse indicates a possible leak. Commit revocation of the entire grant before returning.
+      await tx.query('DELETE FROM mcp_grants WHERE flow_id=$1', [grant.flow_id])
+      return oauthErrorResponse(invalidRefresh())
+    }
+    const scopes = requested === undefined ? approved : parseOAuthScopes(requested)
+    if (!scopes || !scopes.every((scope) => approved.includes(scope)))
+      throw new OAuthError('invalid_scope', 'Request a subset of the originally approved scopes.')
+
+    const limit = Math.min(Number(grant.refresh_expires), Number(grant.session_expires))
+    const tokens = mintTokens(time, limit, scopes)
+    await tx.query('UPDATE oauth_refresh_tokens SET used=true WHERE token_hash=$1', [tokenHash])
+    await tx.query(
+      'UPDATE mcp_grants SET credential_hash=$1, expires=$2, scopes=$3 WHERE flow_id=$4',
+      [tokens.accessHash, tokens.expires, tokens.response.scope, grant.flow_id],
+    )
+    await saveRefreshToken(tx, grant.flow_id, tokens.refreshHash)
+    return credentialResponse(tokens.response)
   })
 }
 
@@ -567,6 +646,7 @@ async function exchange(request: Request, origin: string) {
   const form = await readForm(request)
   const grantType = one(form, 'grant_type')
   if (grantType === deviceGrantType) return exchangeDevice(form, origin)
+  if (grantType === 'refresh_token') return exchangeRefresh(form, origin)
   if (grantType !== 'authorization_code')
     throw new OAuthError('unsupported_grant_type', 'Unsupported OAuth grant type.')
   const resource = resourceFor(form, origin)
@@ -603,13 +683,15 @@ async function exchange(request: Request, origin: string) {
     )
     const scopes = grant?.scopes && parseOAuthScopes(grant.scopes)
     if (!grant || !scopes || !canAuthorizeApp(grant, app, scopes)) throw invalidGrant()
-    const token = mintToken(time, grant.session_expires, scopes)
+    const tokens = mintTokens(time, Number(grant.session_expires), scopes)
     await tx.query(
-      `UPDATE mcp_grants SET credential_hash=$1, code_challenge=NULL, expires=$2
-      WHERE flow_id=$3`,
-      [token.hash, token.expires, grant.flow_id],
+      `UPDATE mcp_grants SET credential_hash=$1, code_challenge=NULL, expires=$2,
+        refresh_expires=$3, refresh_scopes=scopes
+      WHERE flow_id=$4`,
+      [tokens.accessHash, tokens.expires, grant.session_expires, grant.flow_id],
     )
-    return token.response()
+    await saveRefreshToken(tx, grant.flow_id, tokens.refreshHash)
+    return credentialResponse(tokens.response)
   })
 }
 
@@ -618,12 +700,17 @@ async function revoke(request: Request, origin: string) {
   const token = one(form, 'token') ?? ''
   const clientId = one(form, 'client_id') ?? ''
   if (!token || !clientId) throw invalidRequest()
-  if (tokenFormat.test(token)) {
+  const kind = tokenFormat.test(token) ? 'token' : refreshTokenFormat.test(token) ? 'refresh' : null
+  if (kind) {
+    const match =
+      kind === 'token'
+        ? 'credential_hash=$1'
+        : 'flow_id=(SELECT flow_id FROM oauth_refresh_tokens WHERE token_hash=$1)'
     await store().transaction((tx) =>
       tx.query(
         `DELETE FROM mcp_grants
-      WHERE credential_hash=$1 AND client_hash=$2 AND resource=$3 AND code_challenge IS NULL`,
-        [credentialHash('token', token), hash(clientId), origin + mcpPath],
+      WHERE ${match} AND client_hash=$2 AND resource=$3 AND code_challenge IS NULL`,
+        [credentialHash(kind, token), hash(clientId), origin + mcpPath],
       ),
     )
   }
