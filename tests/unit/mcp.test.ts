@@ -176,7 +176,7 @@ test('a callback-free client discovers and redeems a device grant exactly once',
   const metadata = await request('/.well-known/oauth-authorization-server')
   expect(await metadata.json()).toMatchObject({
     device_authorization_endpoint: origin + oauth + '/device/code',
-    grant_types_supported: ['authorization_code', deviceGrantType],
+    grant_types_supported: ['authorization_code', deviceGrantType, 'refresh_token'],
   })
   const owner = await browserSession('device-cli-owner@zixiaolabs.com')
   const reader = await browserSession('device-reader@example.org', 'github')
@@ -246,10 +246,24 @@ test('a callback-free client discovers and redeems a device grant exactly once',
     seconds += device.interval + 10
     const results = await Promise.all([device.poll(), device.poll()])
     expect(results.map(({ status }) => status).sort()).toEqual([200, 400])
-    const tokens = await results.find(({ ok }) => ok)!.json()
-    expect(tokens).toMatchObject({ token_type: 'Bearer', scope: 'docs:read', expires_in: 1800 })
+    const tokens = (await results.find(({ ok }) => ok)!.json()) as OAuthTokens
+    expect(tokens).toMatchObject({
+      token_type: 'Bearer',
+      scope: 'docs:read',
+      expires_in: 1800,
+      refresh_token: expect.stringMatching(/^zxr_/),
+    })
     expect(await results.find(({ ok }) => !ok)!.json()).toMatchObject({ error: 'expired_token' })
     expect(await mcpAccess(tokens.access_token, resource)).toMatchObject({
+      user: { email: 'device-reader@example.org' },
+      scopes: ['docs:read'],
+    })
+    seconds += tokens.expires_in!
+    expect(await mcpAccess(tokens.access_token, resource)).toBeUndefined()
+    const refreshed = await refreshTokens(app.clientId, tokens.refresh_token!)
+    expect(refreshed.status).toBe(200)
+    const next = (await refreshed.json()) as OAuthTokens
+    expect(await mcpAccess(next.access_token, resource)).toMatchObject({
       user: { email: 'device-reader@example.org' },
       scopes: ['docs:read'],
     })
@@ -258,13 +272,16 @@ test('a callback-free client discovers and redeems a device grant exactly once',
         await request(
           `${oauth}/revoke`,
           form({
-            token: tokens.access_token,
+            token: next.access_token,
             client_id: app.clientId,
           }),
         )
       ).status,
     ).toBe(200)
-    expect(await mcpAccess(tokens.access_token, resource)).toBeUndefined()
+    expect(await mcpAccess(next.access_token, resource)).toBeUndefined()
+    expect(await (await refreshTokens(app.clientId, next.refresh_token!)).json()).toMatchObject({
+      error: 'invalid_grant',
+    })
   } finally {
     clock.mockRestore()
   }
@@ -413,16 +430,23 @@ test('a real MCP SDK client discovers OAuth and manages the same grants as the a
   await transport.finishAuth(params.get('code')!)
   expect(tokens).toMatchObject({
     access_token: expect.stringMatching(/^zxm_/),
+    refresh_token: expect.stringMatching(/^zxr_/),
     scope: scopes.join(' '),
     token_type: 'Bearer',
   })
   expect(tokens!.expires_in).toBeGreaterThan(0)
   expect(tokens!.expires_in).toBeLessThanOrEqual(1800)
-  expect(tokens?.refresh_token).toBeUndefined()
   expect(
-    (await store().one('SELECT credential_hash FROM mcp_grants WHERE code_challenge IS NULL'))
-      ?.credential_hash,
-  ).toMatch(/^[a-f0-9]{64}$/)
+    await store().one(
+      `SELECT g.credential_hash, r.token_hash FROM mcp_grants g
+     JOIN oauth_refresh_tokens r ON r.flow_id=g.flow_id
+     WHERE g.client_hash=$1 AND NOT r.used`,
+      [hash(registered.client_id)],
+    ),
+  ).toMatchObject({
+    credential_hash: expect.stringMatching(/^[a-f0-9]{64}$/),
+    token_hash: expect.stringMatching(/^[a-f0-9]{64}$/),
+  })
 
   await client.connect(
     new StreamableHTTPClientTransport(new URL(resource), {
@@ -431,6 +455,15 @@ test('a real MCP SDK client discovers OAuth and manages the same grants as the a
     }),
   )
   try {
+    const initial = tokens!
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + initial.expires_in! * 1000)
+    try {
+      expect((await client.listTools()).tools).not.toHaveLength(0)
+      expect(tokens?.access_token).not.toBe(initial.access_token)
+      expect(tokens?.refresh_token).not.toBe(initial.refresh_token)
+    } finally {
+      clock.mockRestore()
+    }
     const register = 'register_publish_repository'
     const unregister = 'unregister_publish_repository'
     expect((await client.listTools()).tools.map(({ name }) => name)).toEqual([
@@ -497,6 +530,9 @@ test('a real MCP SDK client discovers OAuth and manages the same grants as the a
     expect((await request(resource, { headers })).status).toBe(405)
     vi.stubEnv('PORTAL_ADMIN_EMAILS', '')
     expect((await request(resource, { headers })).status).toBe(401)
+    expect(
+      await (await refreshTokens(registered.client_id, tokens!.refresh_token!)).json(),
+    ).toMatchObject({ error: 'invalid_grant' })
     vi.stubEnv('PORTAL_ADMIN_EMAILS', adminEmail)
     vi.stubEnv('PORTAL_SECRET', 'rotated-test-secret')
     expect((await request(resource, { headers })).status).toBe(401)
@@ -577,7 +613,7 @@ test('OAuth requires explicit email-admin approval, exact bindings and a single-
   expect(await (await exchange({ resource: `${origin}/api/publish` })).json()).toMatchObject({
     error: 'invalid_target',
   })
-  const { access_token } = await (await exchange()).json()
+  const { access_token, refresh_token } = (await (await exchange()).json()) as OAuthTokens
   expect(access_token).toMatch(/^zxm_/)
   expect(await (await exchange()).json()).toMatchObject({ error: 'invalid_grant' })
   expect((await request(resource, { headers: bearer(access_token) })).status).toBe(405)
@@ -601,6 +637,9 @@ test('OAuth requires explicit email-admin approval, exact bindings and a single-
       .status,
   ).toBe(200)
   expect((await request(resource, { headers: bearer(access_token) })).status).toBe(401)
+  expect(await (await refreshTokens(client_id, refresh_token!)).json()).toMatchObject({
+    error: 'invalid_grant',
+  })
 
   const wrongRedirect = (await startFlow({ redirect_uri: `${callback}/other` })).pending
   expect(wrongRedirect.status).toBe(400)
@@ -631,15 +670,144 @@ function exchangeCode(flow: Awaited<ReturnType<typeof startFlow>>, code: string,
   )
 }
 
-async function tokenFor(app: OAuthApp, cookie: string) {
-  const flow = await startFlow({}, app)
+function refreshTokens(clientId: string, token: string, overrides: Record<string, string> = {}) {
+  return request(
+    `${oauth}/token`,
+    form({ grant_type: 'refresh_token', client_id: clientId, refresh_token: token, ...overrides }),
+  )
+}
+
+async function tokensFor(app: OAuthApp, cookie: string, scope = app.scopes.join(' ')) {
+  const flow = await startFlow({ scope }, app)
   const code = (await approve(flow.pending, cookie)).get('code')!
   const issued = await exchangeCode(flow, code)
   expect(issued.status).toBe(200)
-  const { access_token, scope } = await issued.json()
-  expect(scope).toBe(app.scopes.join(' '))
-  return access_token as string
+  return (await issued.json()) as OAuthTokens & { refresh_token: string; expires_in: number }
 }
+
+async function tokenFor(app: OAuthApp, cookie: string) {
+  const tokens = await tokensFor(app, cookie)
+  expect(tokens.scope).toBe(app.scopes.join(' '))
+  return tokens.access_token
+}
+
+test('refresh is bound to the OAuth client, MCP resource and original consent', async () => {
+  const owner = await browserSession('refresh-owner@zixiaolabs.com')
+  const app = await registerApp(owner, ['docs:read', 'oauth:apps'])
+  const other = await registerApp(owner, 'docs:read')
+  const first = await tokensFor(app, owner, 'docs:read')
+  expect((await request(resource, { headers: bearer(first.refresh_token) })).status).toBe(401)
+  for (const [clientId, token, fields, error] of [
+    [app.clientId, '', {}, 'invalid_request'],
+    [app.clientId, first.access_token, {}, 'invalid_grant'],
+    [other.clientId, first.refresh_token, {}, 'invalid_grant'],
+    [app.clientId, first.refresh_token, { resource: `${origin}/api/publish` }, 'invalid_target'],
+    [app.clientId, first.refresh_token, { scope: 'docs:read oauth:apps' }, 'invalid_scope'],
+  ] as const) {
+    const rejected = await refreshTokens(clientId, token, fields)
+    expect(rejected.status).toBe(400)
+    expect(await rejected.json()).toMatchObject({ error })
+  }
+  const renewed = await refreshTokens(app.clientId, first.refresh_token, { resource })
+  expect(renewed.status).toBe(200)
+  expect(renewed.headers.get('cache-control')).toBe('no-store')
+  expect(renewed.headers.get('pragma')).toBe('no-cache')
+  const next = (await renewed.json()) as OAuthTokens
+  expect(next.scope).toBe('docs:read')
+  expect(next.refresh_token).not.toBe(first.refresh_token)
+  expect(await mcpAccess(first.access_token, resource)).toBeUndefined()
+
+  const full = await tokensFor(app, owner)
+  const narrowed = (await (
+    await refreshTokens(app.clientId, full.refresh_token, { scope: 'docs:read' })
+  ).json()) as OAuthTokens
+  expect(await mcpAccess(narrowed.access_token, resource)).toMatchObject({ scopes: ['docs:read'] })
+  const restored = await refreshTokens(app.clientId, narrowed.refresh_token!)
+  expect(await restored.json()).toMatchObject({ scope: 'docs:read oauth:apps' })
+})
+
+test('concurrent reuse of a refresh token revokes the entire rotation chain', async () => {
+  const owner = await browserSession('refresh-replay@zixiaolabs.com')
+  const app = await registerApp(owner, 'docs:read')
+  const { refresh_token } = await tokensFor(app, owner)
+  const results = await Promise.all([
+    refreshTokens(app.clientId, refresh_token),
+    refreshTokens(app.clientId, refresh_token),
+  ])
+  expect(results.map(({ status }) => status).sort()).toEqual([200, 400])
+  expect(await results.find(({ ok }) => !ok)!.json()).toMatchObject({ error: 'invalid_grant' })
+  const rotated = (await results.find(({ ok }) => ok)!.json()) as OAuthTokens
+  expect(await mcpAccess(rotated.access_token, resource)).toBeUndefined()
+  expect(await (await refreshTokens(app.clientId, rotated.refresh_token!)).json()).toMatchObject({
+    error: 'invalid_grant',
+  })
+})
+
+test('refresh after access expiry remains capped by the original session deadline', async () => {
+  const owner = await browserSession('refresh-lifetime@zixiaolabs.com')
+  const deadline = decodeJwt(owner.split('=')[1]).exp!
+  const app = await registerApp(owner, 'docs:read')
+  const first = await tokensFor(app, owner)
+  const clock = vi.spyOn(Date, 'now').mockReturnValue((deadline - 10) * 1000)
+  try {
+    // A new consent prunes expired grants, but must retain refreshable ones.
+    const second = await tokensFor(app, owner)
+    expect(await mcpAccess(first.access_token, resource)).toBeUndefined()
+    expect(
+      await (await request(oauthAppsPath, { headers: { cookie: owner } })).json(),
+    ).toMatchObject({ apps: [{ clientId: app.clientId, activeTokens: 2 }] })
+
+    const { access_token, refresh_token, expires_in } = (await (
+      await refreshTokens(app.clientId, first.refresh_token)
+    ).json()) as OAuthTokens
+    expect(expires_in).toBe(10)
+    expect(await mcpAccess(access_token, resource)).toBeDefined()
+    clock.mockReturnValue(deadline * 1000)
+    expect(await mcpAccess(access_token, resource)).toBeUndefined()
+    for (const token of [refresh_token!, second.refresh_token])
+      expect(await (await refreshTokens(app.clientId, token)).json()).toMatchObject({
+        error: 'invalid_grant',
+      })
+  } finally {
+    clock.mockRestore()
+  }
+})
+
+test('revocation and app clearing disable refresh even after the access token expires', async () => {
+  const owner = await browserSession('refresh-revoke@zixiaolabs.com')
+  const app = await registerApp(owner, 'docs:read')
+  const first = await tokensFor(app, owner)
+  const second = await tokensFor(app, owner)
+  const revoke = () =>
+    request(
+      `${oauth}/revoke`,
+      form({
+        client_id: app.clientId,
+        token: first.refresh_token,
+        token_type_hint: 'refresh_token',
+      }),
+    )
+  expect((await revoke()).status).toBe(200)
+  expect((await revoke()).status).toBe(200)
+  expect(await mcpAccess(first.access_token, resource)).toBeUndefined()
+  expect(await (await refreshTokens(app.clientId, first.refresh_token)).json()).toMatchObject({
+    error: 'invalid_grant',
+  })
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + second.expires_in * 1000)
+  try {
+    expect(await mcpAccess(second.access_token, resource)).toBeUndefined()
+    const cleared = await request(`${oauthAppsPath}/${app.clientId}/tokens`, {
+      method: 'DELETE',
+      headers: { origin, cookie: owner },
+    })
+    expect(await cleared.json()).toMatchObject({ revoked: 1 })
+    expect(await (await refreshTokens(app.clientId, second.refresh_token)).json()).toMatchObject({
+      error: 'invalid_grant',
+    })
+  } finally {
+    clock.mockRestore()
+  }
+})
 
 async function connect(token: string) {
   const client = new Client({ name: 'test-client', version: '1.0' })
@@ -1019,7 +1187,7 @@ test('owners can replace app scopes without replacing the client ID or reusing o
     })
   }
 
-  const token = await tokenFor(app, owner)
+  const { access_token: token, refresh_token } = await tokensFor(app, owner)
   const approved = await startFlow({}, app)
   const code = (await approve(approved.pending, owner)).get('code')!
   const pending = await startFlow({}, app)
@@ -1048,6 +1216,9 @@ test('owners can replace app scopes without replacing the client ID or reusing o
     changed: true,
   })
   expect((await request(resource, { headers: bearer(token) })).status).toBe(401)
+  expect(await (await refreshTokens(clientId, refresh_token)).json()).toMatchObject({
+    error: 'invalid_grant',
+  })
   expect(await (await exchangeCode(approved, code)).json()).toMatchObject({
     error: 'invalid_grant',
   })
