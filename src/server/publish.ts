@@ -49,7 +49,7 @@ export function actionsClaims(claims: JWTPayload, orgId: string) {
     claims.workflow_ref !== expectedWorkflow ||
     (claims.job_workflow_ref !== undefined && claims.job_workflow_ref !== expectedWorkflow) ||
     typeof claims.sha !== 'string' ||
-    !/^[a-f0-9]{40}$/.test(claims.sha) ||
+    !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(claims.sha) ||
     typeof claims.jti !== 'string' ||
     !claims.jti ||
     typeof claims.exp !== 'number' ||

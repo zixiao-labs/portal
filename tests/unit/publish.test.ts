@@ -1,7 +1,7 @@
 import { expect, test, vi } from '@lightning-js/lightning'
 import { exportJWK, generateKeyPair, SignJWT, type JWTPayload } from 'jose'
 import { api } from '../../src/server/api'
-import { findDocument } from '../../src/server/store'
+import { findCollection, findDocument } from '../../src/server/store'
 import { testDatabase } from '../database'
 
 test('publish accepts only a short-lived, signed GitHub OIDC bearer for an allowlisted repository', async () => {
@@ -77,6 +77,19 @@ test('publish accepts only a short-lived, signed GitHub OIDC bearer for an allow
     expect((await send(await jwt({ iat: time - 361 }))).status).toBe(403)
     expect((await send(await jwt({ repository_id: '44' }))).status).toBe(403)
     expect((await send(await jwt({}, other.privateKey))).status).toBe(403)
+    const sha256 = '0123456789abcdef'.repeat(4)
+    for (const sha of [
+      undefined,
+      64,
+      payload.sha.slice(1),
+      payload.sha + '0',
+      sha256.slice(1),
+      sha256 + '0',
+      sha256.slice(1) + 'g',
+      sha256.toUpperCase(),
+    ]) {
+      expect((await send(await jwt({ sha }))).status).toBe(403)
+    }
     expect(await findDocument('project', 'start')).toBeUndefined()
     const published = await send(good)
     expect(published.status).toBe(200)
@@ -87,7 +100,12 @@ test('publish accepts only a short-lived, signed GitHub OIDC bearer for an allow
       llmsTxt: `${origin}/docs/project/llms.txt`,
     })
     expect((await findDocument('project', 'start'))?.title).toBe('Start')
+    expect((await findCollection('project'))?.collection.revision).toBe(payload.sha)
     expect((await send(good)).status).toBe(409)
+    const next = await jwt({ sha: sha256, jti: 'sha256-run' })
+    expect((await send(next)).status).toBe(200)
+    expect((await findCollection('project'))?.collection.revision).toBe(sha256)
+    expect((await send(next)).status).toBe(409)
     const otherRepo = {
       repository_id: '44',
       repository: 'zixiao-labs/other',
