@@ -1,3 +1,4 @@
+from contextlib import chdir
 import importlib.util
 import io
 import json
@@ -17,11 +18,13 @@ SPEC.loader.exec_module(publisher)
 
 class PublishActionTest(unittest.TestCase):
     def test_collects_only_tracked_and_unignored_documents(self):
-        original = Path.cwd()
-        with tempfile.TemporaryDirectory() as temporary:
-            os.chdir(temporary)
-            self.addCleanup(os.chdir, original)
-            subprocess.run(["git", "init", "-q"], check=True)
+        for object_format in ("sha1", "sha256"):
+            with self.subTest(object_format=object_format):
+                self.assert_collects_documents(object_format)
+
+    def assert_collects_documents(self, object_format):
+        with tempfile.TemporaryDirectory() as temporary, chdir(temporary):
+            subprocess.run(["git", "init", "-q", f"--object-format={object_format}"], check=True)
             Path("docs").mkdir()
             Path(".docsignore").write_text("/docs/*.md\n!/docs/guide.md\n!/docs/legacy.md\n")
             Path(".gitignore").write_text("!/docs/*.md\n/docs/legacy.md\n")

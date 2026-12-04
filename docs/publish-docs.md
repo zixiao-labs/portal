@@ -9,6 +9,8 @@ Authorized repositories in the `zixiao-labs` GitHub organization can publish a c
 3. Configure the GitHub Actions environment `docs-publish` to allow deployments from `main` only, with required reviewers where supported. Protect `main` and review changes to the docs and publishing workflow. The repository variable `PORTAL_DOCS_ENABLED` must be `true`.
 4. Give the publishing job `contents: read` and `id-token: write`. The GitHub job is the publisher; neither a personal access token nor a portal CLI token is accepted.
 
+The workflow template supports both Git SHA-1 and SHA-256 repositories. If you copied an older template, update its `actions/checkout` pin to the one in the current template before using it with a SHA-256 repository.
+
 The template runs on a push to `main` affecting the docs or publishing configuration. You can trigger it from a terminal after your changes have landed:
 
 ```sh
@@ -27,6 +29,8 @@ Send 1–250 files with up to 120,000 UTF-16 code units per file in a JSON paylo
 ## Submit via HTTP from a publishing job
 
 If you use another HTTP client inside the authorized workflow, request a GitHub Actions OIDC JWT with the exact audience `https://zixiaolabs.com/api/publish`. The portal checks the organization, repository ID and name, workflow path, branch, job environment, event, and freshness. A JWT can be used for only one successful publication. Keep it out of logs.
+
+The portal records the full commit ID from the signed JWT's `sha` claim: 40 lowercase hexadecimal characters for Git SHA-1 or 64 for Git SHA-256. Do not include the commit ID in the request body.
 
 Send `POST /api/publish` with `Content-Type: application/json`, `Authorization: Bearer` followed by that OIDC JWT, and a full snapshot. Paths in the request are relative to `docs/`, not the repository root.
 
