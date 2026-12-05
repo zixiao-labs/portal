@@ -539,8 +539,10 @@ test('public documents render with SEO, route to an article, and can be searched
     expect(await page.getByRole('status').textContent()).toBe('找到 0 篇文档')
     await page.getByRole('button', { name: '清除搜索' }).click()
     expect(await search.inputValue()).toBe('')
-    await search.fill('handbook guide/start.md')
+    await search.fill('  HANDBOOK  guide/start.md  ')
     expect(await page.getByRole('status').textContent()).toBe('找到 1 篇文档')
+    await page.getByRole('link', { name: /Handbook.*guide\/start\.md/ }).waitFor()
+    await search.fill('handbook guide/start.md')
     await page.emulateMedia({ colorScheme: 'dark' })
     await expectMode(page, 'dark')
     await screenshot(page, 'docs-desktop-dark')
@@ -590,6 +592,23 @@ test('public documents serve build assets compressed when the browser accepts gz
     Number(identity.headers.get('Content-Length')),
   )
   expect(await gzip.text()).toBe(await identity.text())
+})
+
+test('the keyboard skip link reveals itself and focuses the article without JavaScript', async () => {
+  const page = await browser!.newPage({ javaScriptEnabled: false })
+  try {
+    await page.goto(`${origin}/docs/handbook/guide/start`)
+    const skip = page.getByRole('link', { name: '跳到主内容' })
+    const hidden = (await skip.boundingBox())!
+    expect(hidden.y + hidden.height).toBeLessThan(0)
+    await page.keyboard.press('Tab')
+    await page.locator('.skip-link:focus').waitFor()
+    expect((await skip.boundingBox())!.y).toBeGreaterThanOrEqual(0)
+    await skip.press('Enter')
+    await page.locator('main:focus').waitFor()
+  } finally {
+    await page.close()
+  }
 })
 
 test('a public article can be read and navigated on mobile without JavaScript', async () => {
@@ -1089,16 +1108,29 @@ test('OAuth apps register, share read-only consent with a GitHub visitor and rev
     await screenshot(page, 'oauth-app-mobile-dark')
     const clear = row.getByRole('button', { name: '清除 Token' })
     await clear.press('Enter')
-    await page.getByRole('dialog', { name: '清除授权 Token' }).waitFor()
+    const confirmation = page.getByRole('dialog', { name: '清除授权 Token' })
+    await confirmation.waitFor()
     await screenshot(page, 'oauth-clear-confirmation-mobile-dark')
     await page.keyboard.press('Escape')
-    await page.getByRole('dialog').waitFor({ state: 'hidden' })
+    await confirmation.waitFor({ state: 'hidden' })
     expect(await clear.evaluate((button) => document.activeElement === button)).toBe(true)
+    await clear.click()
+    await confirmation.getByRole('button', { name: '返回' }).click()
+    await confirmation.waitFor({ state: 'hidden' })
     expect((await auth()).status).toBe(405)
     await clear.click()
-    await page.getByRole('button', { name: '确认清除' }).click()
+    await confirmation.getByRole('button', { name: '确认清除' }).click()
     await row.getByText('0 个有效 Token').waitFor()
     expect((await auth()).status).toBe(401)
+
+    // Closing the reused confirmation with Escape must not repeat the last confirmation.
+    const unregister = row.getByRole('button', { name: '取消注册' })
+    await unregister.click()
+    const unregisterDialog = page.getByRole('dialog', { name: '取消应用注册' })
+    await unregisterDialog.waitFor()
+    await page.keyboard.press('Escape')
+    await unregisterDialog.waitFor({ state: 'hidden' })
+    expect(await unregister.evaluate((button) => document.activeElement === button)).toBe(true)
 
     const edit = row.getByRole('button', { name: '修改授权设置' })
     await edit.click()
@@ -1106,6 +1138,12 @@ test('OAuth apps register, share read-only consent with a GitHub visitor and rev
     const save = editor.getByRole('button', { name: '保存设置' })
     const read = editor.getByRole('checkbox', { name: readLabel })
     const manage = editor.getByRole('checkbox', { name: manageLabel })
+    await manage.press('Space')
+    expect(await save.isEnabled()).toBe(true)
+    await editor.getByRole('button', { name: '返回' }).click()
+    await editor.waitFor({ state: 'hidden' })
+    expect(await edit.evaluate((button) => document.activeElement === button)).toBe(true)
+    await edit.click()
     expect(await save.isDisabled()).toBe(true)
     expect(await read.isChecked()).toBe(true)
     expect(await manage.isChecked()).toBe(true)
@@ -1132,8 +1170,8 @@ test('OAuth apps register, share read-only consent with a GitHub visitor and rev
     await visitor.getByRole('alert').filter({ hasText: '仅注册者可授权' }).waitFor()
     expect(await approve.count()).toBe(0)
 
-    await row.getByRole('button', { name: '取消注册' }).click()
-    await page.getByRole('button', { name: '确认取消注册' }).click()
+    await unregister.click()
+    await unregisterDialog.getByRole('button', { name: '确认取消注册' }).click()
     await row.waitFor({ state: 'detached' })
     await page.reload()
     await page.getByRole('heading', { name: '还没有注册应用' }).waitFor()

@@ -344,10 +344,11 @@
 
 .doc-toc-chevron {
   margin-inline-start: auto;
+  rotate: 0deg;
 }
 
 .doc-toc-mobile[open] .doc-toc-chevron {
-  transform: rotate(180deg);
+  rotate: 180deg;
 }
 
 .doc-toc-mobile nav {

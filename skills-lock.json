@@ -1,12 +1,19 @@
 {
-  "version": 2,
   "skills": {
+    "modern-web-guidance": {
+      "commit": "9eb7c2884b645e85d6da1731fcaa96f5146f01a6",
+      "computedHash": "3bbe99737af239ef4acf33763f7cdf2c9695a0f9a46d07597908a264708d7002",
+      "skillPath": "skills/modern-web-guidance/SKILL.md",
+      "source": "GoogleChrome/modern-web-guidance",
+      "sourceType": "github"
+    },
     "oil-ui": {
-      "source": "oil-oil/oil-ui",
       "commit": "f35b813a422db17bf39c74c14d1e9ac32e7cd29b",
-      "sourceType": "github",
+      "computedHash": "867f01abec8a2cc90d0dc36739054228b233012e55b231d6003ee9a76fac6615",
       "skillPath": "SKILL.md",
-      "computedHash": "867f01abec8a2cc90d0dc36739054228b233012e55b231d6003ee9a76fac6615"
+      "source": "oil-oil/oil-ui",
+      "sourceType": "github"
     }
-  }
+  },
+  "version": 2
 }

@@ -8,7 +8,7 @@ import {
   RadioGroup,
   TextField,
 } from '@zixiao-labs/ui-kits-react'
-import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type SubmitEvent } from 'react'
 import {
   defaultOAuthAudience,
   oauthAppsPath,
@@ -110,7 +110,10 @@ function AppSettingsEditor({
     dialog.current?.showModal()
   }, [])
 
-  async function save(event: FormEvent<HTMLFormElement>) {
+  async function save(event: SubmitEvent<HTMLFormElement>) {
+    const { submitter } = event.nativeEvent
+    // The Return button submits with method="dialog"; let the browser dismiss it.
+    if (submitter instanceof HTMLButtonElement && submitter.formMethod === 'dialog') return
     event.preventDefault()
     if (busy || !changed || scopes.length === 0) return
     setBusy(true)
@@ -165,9 +168,11 @@ function AppSettingsEditor({
         )}
         <div className="oauth-actions">
           <Button
+            type="submit"
+            formMethod="dialog"
+            formNoValidate
             variant="outline"
             disabled={busy}
-            onClick={() => dialog.current?.close()}
             autoFocus
           >
             返回
@@ -229,7 +234,7 @@ export function OAuthAppsPage() {
     }
   }
 
-  async function register(event: FormEvent<HTMLFormElement>) {
+  async function register(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault()
     if (scopes.length === 0) return
     await act(async () => {
@@ -248,6 +253,11 @@ export function OAuthAppsPage() {
       registerButton.current?.focus()
       setStatus(`已注册 ${app.name}。请将 Client ID 填入客户端，再发起授权。`)
     })
+  }
+
+  function confirmRevocation(app: OAuthApp, remove: boolean) {
+    // Keep the chosen app until the dialog's asynchronous close event is handled.
+    setConfirmation((pending) => pending ?? { app, remove })
   }
 
   async function revoke(app: OAuthApp, remove: boolean) {
@@ -415,14 +425,14 @@ export function OAuthAppsPage() {
                     <Button
                       variant="outline"
                       disabled={busy}
-                      onClick={() => setConfirmation({ app, remove: false })}
+                      onClick={() => confirmRevocation(app, false)}
                     >
                       清除 Token
                     </Button>
                     <Button
                       variant="ghost"
                       disabled={busy}
-                      onClick={() => setConfirmation({ app, remove: true })}
+                      onClick={() => confirmRevocation(app, true)}
                     >
                       取消注册
                     </Button>
@@ -462,7 +472,13 @@ export function OAuthAppsPage() {
             className="sheet oauth-dialog"
             aria-labelledby="oauth-dialog-title"
             aria-describedby="oauth-dialog-description"
-            onClose={() => setConfirmation(undefined)}
+            onClose={({ currentTarget }) => {
+              const confirmed = currentTarget.returnValue === 'confirm'
+              // Escape may preserve the previous return value on this reused dialog.
+              currentTarget.returnValue = ''
+              setConfirmation(undefined)
+              if (confirmed && confirmation) void revoke(confirmation.app, confirmation.remove)
+            }}
           >
             {confirmation && (
               <>
@@ -476,16 +492,10 @@ export function OAuthAppsPage() {
                     : 'Client ID 保持不变，可以再次授权。'}
                 </p>
                 <form method="dialog" className="oauth-actions">
-                  <Button variant="outline" type="submit" autoFocus>
+                  <Button variant="outline" type="submit" value="cancel" autoFocus>
                     返回
                   </Button>
-                  <Button
-                    variant="solid"
-                    onClick={() => {
-                      dialog.current?.close()
-                      void revoke(confirmation.app, confirmation.remove)
-                    }}
-                  >
+                  <Button variant="solid" type="submit" value="confirm">
                     {confirmation.remove ? '确认取消注册' : '确认清除'}
                   </Button>
                 </form>
