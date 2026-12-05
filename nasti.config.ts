@@ -54,6 +54,7 @@ export default defineConfig({
           external: [
             /^@modelcontextprotocol\/sdk\//,
             '@redis/client',
+            '@simplewebauthn/server',
             'jose',
             'nodemailer',
             'pg',

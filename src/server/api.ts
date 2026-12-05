@@ -1,5 +1,6 @@
 import type { AccountInfo } from '../account-info'
 import { oauthAppsPath } from '../oauth-app-info'
+import { passkeyLoginPath, passkeysPath } from '../passkey-info'
 import { adminAccess, adminApi, cliApi } from './admin'
 import { checkCode, finishGithub, sendCode, startGithub } from './auth'
 import { config } from './config'
@@ -7,6 +8,7 @@ import { checkOrigin, HttpError, json, readJson } from './http'
 import { mcp } from './mcp'
 import { mcpOAuth, mcpPath } from './mcp-auth'
 import { oauthAppsApi } from './oauth-apps'
+import { passkeyOptions, passkeyVerify, passkeysApi } from './passkeys'
 import { publish } from './publish'
 import { removeSession, session } from './session'
 
@@ -31,6 +33,13 @@ export async function api(request: Request, path: string) {
     if (path.startsWith(`${mcpPath}/oauth/`)) return await mcpOAuth(request, path, origin)
     if (path.startsWith('/api/cli/')) return await cliApi(request, path)
     if (method === 'POST' || method === 'PATCH' || method === 'DELETE') checkOrigin(request, origin)
+    if (path === passkeysPath) return await passkeysApi(request)
+    if (method === 'POST') {
+      if (path === `${passkeysPath}/options`) return await passkeyOptions(request, true)
+      if (path === `${passkeysPath}/verify`) return await passkeyVerify(request, true)
+      if (path === `${passkeyLoginPath}/options`) return await passkeyOptions(request, false)
+      if (path === `${passkeyLoginPath}/verify`) return await passkeyVerify(request, false)
+    }
     if (path === oauthAppsPath || path.startsWith(`${oauthAppsPath}/`))
       return await oauthAppsApi(request, path)
     if (path.startsWith('/api/admin/')) return await adminApi(request, path)

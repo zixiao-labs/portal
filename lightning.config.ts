@@ -11,6 +11,7 @@ export default defineConfig({
             '@lightning-js/lightning',
             /^@modelcontextprotocol\/sdk\//,
             '@redis/client',
+            '@simplewebauthn/server',
             'zod',
             'playwright',
             'pngjs',

@@ -265,6 +265,9 @@ h2 {
 .github-button:hover {
   background: var(--zx-accent-hover);
 }
+.passkey-sign-in {
+  margin-top: 12px;
+}
 .login-form {
   margin-top: 24px;
   border-top: 1px solid var(--zx-border);
@@ -365,6 +368,48 @@ h2 {
 }
 .account-link p {
   margin-top: 0;
+}
+.account-passkeys {
+  border-block-start: 1px solid var(--zx-border);
+  padding-block-start: 20px;
+}
+.account-passkeys h3 {
+  margin: 0 0 6px;
+  font: 600 16px/24px var(--zx-font);
+}
+.account-passkeys .form-stack {
+  justify-items: start;
+}
+.account-passkeys .form-stack > :first-child {
+  inline-size: min(100%, 320px);
+}
+.account-passkeys [role='alert'],
+.account-passkeys [role='status'] {
+  margin-block: 12px 0;
+}
+.passkey-list {
+  display: grid;
+  gap: 8px;
+  list-style: none;
+  margin: 0 0 16px;
+  padding: 0;
+}
+.passkey-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.passkey-list li > div {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+.passkey-list small {
+  display: block;
+  color: var(--zx-muted);
+}
+.passkey-list button {
+  flex-shrink: 0;
 }
 .account-links,
 .admin-nav,

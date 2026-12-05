@@ -49,6 +49,12 @@ Nasti 2.11 的 Start 热更新暂时关闭；源文件变化后重新加载浏�
 
 开发无需凭据即可查看登录页面和空文档库。若要连调 GitHub，单独注册一个回调为 `http://localhost:3000/api/auth/github/callback` 的 OAuth App。不要复制生产 OAuth 密钥到本地。使用 `.env.example` 作为配置参考；不测试邮件时将 SMTP 参数全部留空。
 
+### 通行密钥（Passkey）
+
+员工和访客均可在登录后，从「个人中心 → 通行密钥」添加或移除密钥。管理密钥要求在最近 10 分钟内登录。绑定后，从登录页选择「使用通行密钥登录」即可用设备解锁或支持用户验证的安全密钥登录，无需输入邮箱或使用 GitHub。请保留原登录方式，或为另一台设备添加一把密钥，以备恢复访问。通行密钥不用于创建账户，不替代需要工作邮箱验证的后台管理或 OAuth 授权。
+
+WebAuthn 使用 `PORTAL_ORIGIN` 的完整来源校验请求，其主机名为 RP ID，不需要额外配置。生产必须使用 HTTPS；本地开发建议使用 `localhost`。更换主机名会改变 RP ID，用户须在新址重新绑定。
+
 ## 正式部署
 
 **正式入口是 `https://zixiaolabs.com`。** 访问 `/` 会收到 `301` 并进入 `/login`；公开文档仍在 `/docs`。登录、文档的 canonical 和 sitemap 均指向裸域。生产仅允许在紫霄实验室授权域名部署，并拒绝与 `PORTAL_ORIGIN` 不符的 `Host`（HTTP 421）。`pnpm dev` 只用于本机开发。
@@ -57,7 +63,7 @@ Nasti 2.11 的 Start 热更新暂时关闭；源文件变化后重新加载浏�
 
 部署日志记录镜像摘要、拉取进度、数据库预检、`/login` 和读取 PostgreSQL 的 `/sitemap.xml` 的 HTTP 检查结果，以及回滚和清理结果。日常部署失败会恢复上一版 PostgreSQL 容器，但不会回退数据库。首次 SQLite 切换必须先在维护窗口通过阿里云 Workbench 备份，见[切换手册](deploy/database-cutover.md)；切换后失败不会自动重启 SQLite 旧版。公网 HTTPS 单独检查，证书或代理故障不会触发应用回滚。
 
-已有 PostgreSQL schema 1、2 或 3 的实例须先按[数据库升级步骤](deploy/production-data.md#升级到-postgresql-schema-4)停机迁移，再启动支持 OAuth Refresh Token 的版本。本地已有数据库使用 `pnpm db:migrate`，不要重新运行 `pnpm db:setup`。
+已有 PostgreSQL schema 1–4 的实例须先按[数据库升级步骤](deploy/production-data.md#升级到-postgresql-schema-5)停机迁移，再启动支持通行密钥的版本。本地已有数据库使用 `pnpm db:migrate`，不要重新运行 `pnpm db:setup`。
 
 ### 从 Delta 自助上线
 
