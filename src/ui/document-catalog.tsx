@@ -45,17 +45,13 @@ function Catalog({
 }) {
   const [filter, setFilter] = useState('')
   const terms = filter.trim().toLowerCase().split(/\s+/).filter(Boolean)
-  const entries = new Map<string, DocumentEntry[]>()
-  let count = 0
-  for (const article of articles) {
-    const text =
-      `${article.collection} ${article.title} ${article.summary} ${article.slug}.${article.format}`.toLowerCase()
-    if (!terms.every((term) => text.includes(term))) continue
-    let group = entries.get(article.collection)
-    if (!group) entries.set(article.collection, (group = []))
-    group.push(article)
-    count++
-  }
+  const matching = terms.length
+    ? articles.filter(({ collection, title, summary, slug, format }) => {
+        const text = `${collection} ${title} ${summary} ${slug}.${format}`.toLowerCase()
+        return terms.every((term) => text.includes(term))
+      })
+    : articles
+  const count = matching.length
 
   let results: ReactNode
   if (!articles.length) {
@@ -76,12 +72,13 @@ function Catalog({
   } else if (collection) {
     results = (
       <section className="doc-group" aria-label="仓库文档">
-        <DocumentList articles={entries.get(collection.name)!} />
+        <DocumentList articles={matching} />
       </section>
     )
   } else {
+    const entries = Object.groupBy(matching, (article) => article.collection)
     results = collections.map((group) => {
-      const matches = entries.get(group.name)
+      const matches = entries[group.name]
       if (!matches) return null
       return (
         <section className="doc-group" key={group.name}>

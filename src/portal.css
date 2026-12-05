@@ -48,12 +48,12 @@ select {
   z-index: 5;
   top: 8px;
   left: 8px;
-  transform: translateY(-200%);
+  translate: 0 -200%;
   background: var(--zx-surface-raised);
   padding: 12px;
 }
 .skip-link:focus {
-  transform: none;
+  translate: 0 0;
 }
 
 .site-header {
