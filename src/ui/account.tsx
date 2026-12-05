@@ -3,6 +3,7 @@ import { Link, getRouteApi } from '@tanstack/react-router'
 import { Button } from '@zixiao-labs/ui-kits-react'
 import { useEffect, useState } from 'react'
 import type { AccountInfo } from '../account-info'
+import { AccountPasskeys } from './account-passkeys'
 import { AdminVerification } from './admin-verification'
 import { requestJson, RequestError, userMessage } from './request'
 
@@ -115,6 +116,7 @@ export function AccountPage() {
             </div>
           )}
           {account.adminAccess === 'email-required' && <AdminVerification />}
+          <AccountPasskeys />
           <div className="account-links">
             {account.employee && (
               <Link to="/account/oauth-apps" className="quiet-link">

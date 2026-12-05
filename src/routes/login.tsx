@@ -27,7 +27,8 @@ export const Route = createFileRoute('/login')({
       { title: '登录｜紫霄实验室 Zixiao Laboratories' },
       {
         name: 'description',
-        content: '登录紫霄实验室门户。支持 GitHub 登录，以及面向紫霄实验室员工的工作邮箱验证。',
+        content:
+          '登录紫霄实验室门户。支持通行密钥、GitHub 登录，以及面向紫霄实验室员工的工作邮箱验证。',
       },
       ...(match.search.mcp || match.search.device
         ? [{ name: 'robots', content: 'noindex, nofollow' }]

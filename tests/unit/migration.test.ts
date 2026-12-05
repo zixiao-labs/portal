@@ -60,10 +60,10 @@ test('imports historical accounts, documents and replay records without losing b
       publish_runs: 1,
     })
     expect(await checkDatabase(pool)).toMatchObject({
-      schema_version: 4,
+      schema_version: 5,
       sqlite_backup_sha256: sha256,
     })
-    expect(await db.all('SELECT * FROM users ORDER BY id')).toEqual([
+    expect(await db.all('SELECT id, email, employee, github_id FROM users ORDER BY id')).toEqual([
       { id: '17', email: 'editor@zixiaolabs.com', employee: 1, github_id: '345' },
       { id: '18', email: 'former@zixiaolabs.com', employee: 0, github_id: '999' },
       { id: '9007199254740993', email: 'reader@example.org', employee: 0, github_id: '876' },
@@ -191,6 +191,8 @@ test('the PostgreSQL upgrade preserves read-only sharing without opting write ap
   const { pool, db } = target
   await pool.query(`
     DROP TABLE oauth_refresh_tokens, oauth_device_grants, oauth_device_verification_limits;
+    DROP TABLE passkeys, passkey_flows;
+    ALTER TABLE users DROP COLUMN passkey_handle;
     ALTER TABLE mcp_grants DROP COLUMN refresh_expires, DROP COLUMN refresh_scopes;
     ALTER TABLE oauth_app_registrations DROP COLUMN audience;
     UPDATE portal_database SET schema_version=1 WHERE singleton;
@@ -207,7 +209,7 @@ test('the PostgreSQL upgrade preserves read-only sharing without opting write ap
   `)
   await expect(checkDatabase(pool)).rejects.toThrow('requires an offline upgrade')
   expect(await migrateDatabase(pool)).toBe(true)
-  expect(await checkDatabase(pool)).toMatchObject({ schema_version: 4 })
+  expect(await checkDatabase(pool)).toMatchObject({ schema_version: 5 })
   expect(
     await db.all('SELECT client_id, audience FROM oauth_app_registrations ORDER BY client_id'),
   ).toEqual([
@@ -232,6 +234,8 @@ test('the device flow migration preserves schema 2 applications and grants', asy
   const { pool, db } = target
   await pool.query(`
     DROP TABLE oauth_refresh_tokens, oauth_device_grants, oauth_device_verification_limits;
+    DROP TABLE passkeys, passkey_flows;
+    ALTER TABLE users DROP COLUMN passkey_handle;
     ALTER TABLE mcp_grants DROP COLUMN refresh_expires, DROP COLUMN refresh_scopes;
     UPDATE portal_database SET schema_version=2 WHERE singleton;
     INSERT INTO users (id, email, employee) VALUES (17, 'owner@zixiaolabs.com', 1);
@@ -244,7 +248,7 @@ test('the device flow migration preserves schema 2 applications and grants', asy
   `)
   await expect(checkDatabase(pool)).rejects.toThrow('schema 2 requires an offline upgrade')
   expect(await migrateDatabase(pool)).toBe(true)
-  expect(await checkDatabase(pool)).toMatchObject({ schema_version: 4 })
+  expect(await checkDatabase(pool)).toMatchObject({ schema_version: 5 })
   expect(
     await db.one('SELECT client_id, redirect_uris, audience FROM oauth_app_registrations'),
   ).toEqual({
@@ -261,6 +265,8 @@ test('the refresh token migration preserves schema 3 access tokens, codes and de
   const { pool, db } = target
   await pool.query(`
     DROP TABLE oauth_refresh_tokens;
+    DROP TABLE passkeys, passkey_flows;
+    ALTER TABLE users DROP COLUMN passkey_handle;
     ALTER TABLE mcp_grants DROP COLUMN refresh_expires, DROP COLUMN refresh_scopes;
     UPDATE portal_database SET schema_version=3 WHERE singleton;
     INSERT INTO users (id, email, employee) VALUES (17, 'owner@zixiaolabs.com', 1);
@@ -277,7 +283,7 @@ test('the refresh token migration preserves schema 3 access tokens, codes and de
   `)
   await expect(checkDatabase(pool)).rejects.toThrow('schema 3 requires an offline upgrade')
   expect(await migrateDatabase(pool)).toBe(true)
-  expect(await checkDatabase(pool)).toMatchObject({ schema_version: 4 })
+  expect(await checkDatabase(pool)).toMatchObject({ schema_version: 5 })
   expect(
     await db.all(
       'SELECT credential_hash, refresh_expires, refresh_scopes FROM mcp_grants ORDER BY flow_id',
@@ -290,5 +296,50 @@ test('the refresh token migration preserves schema 3 access tokens, codes and de
     device_hash: 'device-hash',
   })
   expect(await db.all('SELECT token_hash FROM oauth_refresh_tokens')).toEqual([])
+  expect(await migrateDatabase(pool)).toBe(false)
+})
+
+test('schema 4 adds passkeys without changing existing users or OAuth credentials', async () => {
+  await using target = await testDatabase()
+  const { pool, db } = target
+  await pool.query(`
+    DROP TABLE passkeys, passkey_flows;
+    ALTER TABLE users DROP COLUMN passkey_handle;
+    UPDATE portal_database SET schema_version=4 WHERE singleton;
+    INSERT INTO users (id, email, employee, github_id) VALUES
+      (17, 'owner@zixiaolabs.com', 1, NULL), (18, 'reader@example.org', 0, '12345');
+    INSERT INTO sessions VALUES ('old-session', 17, 9999999999);
+    INSERT INTO oauth_app_registrations (client_id, client_hash, owner_id, name, redirect_uris, scopes)
+      VALUES ('docs', 'docs-hash', 17, 'Docs', '[]', 'docs:read');
+    INSERT INTO mcp_grants
+      (flow_id, credential_hash, session_hash, client_hash, resource, redirect_uri, expires, scopes,
+        refresh_expires, refresh_scopes)
+      VALUES ('flow', 'token', 'old-session', 'docs-hash', 'resource', 'uri', 9999999999,
+        'docs:read', 9999999999, 'docs:read');
+    INSERT INTO oauth_refresh_tokens (token_hash, flow_id) VALUES ('refresh', 'flow');
+  `)
+  await expect(checkDatabase(pool)).rejects.toThrow('schema 4 requires an offline upgrade')
+  expect(await migrateDatabase(pool)).toBe(true)
+  expect(await checkDatabase(pool)).toMatchObject({ schema_version: 5 })
+  const users = await db.all<{ passkey_handle: string }>('SELECT * FROM users ORDER BY id')
+  expect(users).toMatchObject([
+    {
+      id: '17',
+      email: 'owner@zixiaolabs.com',
+      github_id: null,
+      passkey_handle: expect.any(String),
+    },
+    {
+      id: '18',
+      email: 'reader@example.org',
+      github_id: '12345',
+      passkey_handle: expect.any(String),
+    },
+  ])
+  expect(users[0].passkey_handle).not.toBe(users[1].passkey_handle)
+  expect(await db.one('SELECT hash FROM sessions')).toEqual({ hash: 'old-session' })
+  expect(await db.one('SELECT token_hash FROM oauth_refresh_tokens')).toEqual({
+    token_hash: 'refresh',
+  })
   expect(await migrateDatabase(pool)).toBe(false)
 })

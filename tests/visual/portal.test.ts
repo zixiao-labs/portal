@@ -9,12 +9,13 @@ import { chromium, type Browser, type Page } from 'playwright'
 import { PNG } from 'pngjs'
 import { servePortal } from '../../scripts/http.mjs'
 import { deviceGrantType } from '../../src/oauth-app-info'
+import { passkeyLoginPath } from '../../src/passkey-info'
 import { hash, opaque } from '../../src/server/http'
 import { renderArticle, replaceCollection } from '../../src/server/publish'
 import { newSession } from '../../src/server/session'
 import { testDatabase } from '../database'
 
-const origin = 'http://127.0.0.1:4178'
+const origin = 'http://localhost:4178'
 const admin = { id: '2', email: 'admin@zixiaolabs.com', employee: 1, github_id: '23456' }
 let session: string
 let adminSession: string
@@ -206,7 +207,7 @@ async function screenshot(page: Page, name: string) {
   expect(rows.join('\n')).toMatchSnapshot()
 }
 
-test('desktop and mobile login keep the GitHub action visible and themed', async () => {
+test('desktop and mobile login keep all sign-in options visible and themed', async () => {
   for (const [name, viewport] of [
     ['login-desktop', { width: 1440, height: 900 }],
     ['login-mobile', { width: 390, height: 844 }],
@@ -216,6 +217,7 @@ test('desktop and mobile login keep the GitHub action visible and themed', async
       await page.goto(`${origin}/login`)
       for (const action of [
         page.getByRole('link', { name: '使用 GitHub 登录' }),
+        page.getByRole('button', { name: '使用通行密钥登录' }),
         page.getByRole('button', { name: '发送验证码' }),
         page.getByRole('link', { name: '浏览公开文档' }),
       ]) {
@@ -264,6 +266,89 @@ test('system dark login keeps the form usable on desktop and mobile', async () =
   }
 })
 
+test('an existing visitor binds, uses and removes a passkey without email or GitHub at sign-in', async () => {
+  const { db } = database!
+  const email = 'passkey-test@example.org'
+  const user = (await db.one<{
+    id: string
+    email: string
+    employee: number
+    github_id: string | null
+  }>('INSERT INTO users (email, employee, github_id) VALUES ($1, 0, $2) RETURNING *', [
+    email,
+    '900001',
+  ]))!
+  const portalSession = (await newSession(new Request(origin), user, 'github')).split(';')[0]
+  const [name, value] = portalSession.split('=')
+  const page = await browser!.newPage({
+    viewport: { width: 390, height: 844 },
+    colorScheme: 'dark',
+    reducedMotion: 'reduce',
+  })
+  try {
+    page.setDefaultTimeout(8000)
+    await page.context().addCookies([{ name, value, url: origin }])
+    const cdp = await page.context().newCDPSession(page)
+    await cdp.send('WebAuthn.enable')
+    await cdp.send('WebAuthn.addVirtualAuthenticator', {
+      options: {
+        protocol: 'ctap2',
+        transport: 'internal',
+        hasResidentKey: true,
+        hasUserVerification: true,
+        isUserVerified: true,
+        automaticPresenceSimulation: true,
+      },
+    })
+    await page.goto(`${origin}/account`)
+    await page.getByRole('textbox', { name: '密钥名称（可选）' }).fill('测试设备')
+    await page.getByRole('button', { name: '添加通行密钥' }).click()
+    await page.getByText('通行密钥已绑定，下次可以直接用它登录。').waitFor()
+    const key = await db.one('SELECT counter FROM passkeys WHERE user_id=$1', [user.id])
+    expect(key).toBeDefined()
+    await db.query('UPDATE passkeys SET created=$1 WHERE user_id=$2', [1767225600, user.id])
+    await page.reload()
+    await page.getByRole('list', { name: '已绑定的通行密钥' }).getByText('测试设备').waitFor()
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390)
+    await screenshot(page, 'account-passkey-mobile-dark')
+
+    await page.getByRole('button', { name: '退出登录' }).click()
+    await page.waitForURL(`${origin}/login`)
+    const verifyRequest = page.waitForRequest(
+      (request) => request.url() === `${origin}${passkeyLoginPath}/verify`,
+    )
+    await page.getByRole('button', { name: '使用通行密钥登录' }).click()
+    const assertion = await verifyRequest
+    await page.waitForURL(`${origin}/account`)
+    await page.getByText(email, { exact: true }).waitFor()
+    const account = await page.request.get(`${origin}/api/account`)
+    expect(await account.json()).toEqual({ email, employee: false, github: true })
+    expect(
+      Number((await db.one('SELECT counter FROM passkeys WHERE user_id=$1', [user.id]))?.counter),
+    ).toBeGreaterThan(Number(key!.counter))
+
+    const replay = await fetch(assertion.url(), {
+      method: 'POST',
+      headers: await assertion.allHeaders(),
+      body: assertion.postData(),
+    })
+    expect(replay.status).toBe(400)
+    expect(replay.headers.getSetCookie()).toEqual([])
+
+    page.once('dialog', (dialog) => void dialog.accept())
+    await page.getByRole('button', { name: '移除通行密钥：测试设备' }).click()
+    await page.getByText('通行密钥已移除。').waitFor()
+    await page.getByRole('button', { name: '退出登录' }).click()
+    await page.waitForURL(`${origin}/login`)
+    await page.getByRole('button', { name: '使用通行密钥登录' }).click()
+    await page.getByRole('alert').filter({ hasText: '无法验证通行密钥' }).waitFor()
+    expect((await page.request.get(`${origin}/api/account`)).status()).toBe(401)
+  } finally {
+    await page.close()
+    await db.query('DELETE FROM users WHERE id=$1', [user.id])
+  }
+})
+
 test('a GitHub error leaves the work email form and public docs usable on a narrow screen', async () => {
   const page = await browser!.newPage({ viewport: { width: 320, height: 640 } })
   try {
@@ -276,6 +361,9 @@ test('a GitHub error leaves the work email form and public docs usable on a narr
     expect(await form.getByRole('alert').count()).toBe(0)
 
     await github.focus()
+    await page.keyboard.press('Tab')
+    const passkey = page.getByRole('button', { name: '使用通行密钥登录' })
+    expect(await passkey.evaluate((button) => button === document.activeElement)).toBe(true)
     await page.keyboard.press('Tab')
     const email = form.getByLabel('工作邮箱')
     expect(await email.evaluate((input) => input === document.activeElement)).toBe(true)
@@ -681,6 +769,7 @@ test('the client-only account gates its data, links GitHub and invalidates the J
     await mockGithubAuthorization(page)
     await page.goto(`${origin}/account`)
     await page.getByText('employee@zixiaolabs.com').waitFor()
+    await page.getByRole('button', { name: '添加通行密钥' }).waitFor()
     await screenshot(page, 'account-desktop')
     await page.emulateMedia({ colorScheme: 'dark' })
     await expectMode(page, 'dark')
@@ -742,6 +831,7 @@ test('a GitHub-signed-in admin keeps the role and can verify their work email wi
     await verify.waitFor()
     const adminLink = page.getByRole('link', { name: '管理后台' })
     expect(await adminLink.count()).toBe(0)
+    await page.getByRole('button', { name: '添加通行密钥' }).waitFor()
     await screenshot(page, 'account-admin-verification-desktop')
 
     await verify.click()

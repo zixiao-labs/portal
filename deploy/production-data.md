@@ -56,9 +56,9 @@ docker compose exec redis redis-cli --user portal --askpass ping
 
 **如果是现有 SQLite 门户，不要运行 `db:setup` 或手工建表。** 初始化密码不会停机；完成后按[切换手册](database-cutover.md)停写、备份并导入。数据库容器的生命周期独立于 Portal 发布；不要使用 `docker compose down -v`，并为 PostgreSQL 单独配置定期备份。
 
-## 升级到 PostgreSQL schema 4
+## 升级到 PostgreSQL schema 5
 
-OAuth Refresh Token 需要 PostgreSQL schema 4。新安装和 SQLite 导入直接使用 schema 4，无需此步骤。现有 schema 1、2 或 3 的部署预检会拒绝启动新版，不会自动修改数据库。
+通行密钥需要 PostgreSQL schema 5。新安装和 SQLite 导入直接使用 schema 5，无需此步骤。现有 schema 1–4 的部署预检会拒绝启动新版，不会自动修改数据库。从 schema 4 升级会为现有账户生成不含个人信息的 WebAuthn 用户标识，并添加密钥与挑战表；现有账户、会话和授权不变。
 
 1. 安排维护窗口，停止所有连接目标数据库的旧版 Portal 实例，并备份 PostgreSQL。不要用旧版 Portal 访问迁移后的数据库。
 2. 使用**新版**镜像、同一份部署环境文件和数据网络，执行 `node scripts/db.mjs migrate`。例如（`revision` 是新版镜像的 Git 提交 SHA）：

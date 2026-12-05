@@ -11,6 +11,7 @@ import {
   type OAuthScope,
 } from '../oauth-app-info'
 import type { DeviceLogin } from '../routes/login'
+import { passkeyMessage, signInWithPasskey } from './passkey'
 import { requestJson, userMessage } from './request'
 
 const oauthErrors = {
@@ -36,13 +37,14 @@ const deviceTitles: Record<DeviceLogin, string> = {
 const loginRoute = getRouteApi('/login')
 
 export function LoginRoute() {
-  const { error, mcp, device } = loginRoute.useSearch()
+  const { error, mcp, device, verifyEmail } = loginRoute.useSearch()
   return (
     <LoginPage
       key={device ?? (mcp ? 'mcp' : 'login')}
       oauthError={error}
       mcp={!device && mcp}
       device={device}
+      verifyEmail={verifyEmail}
     />
   )
 }
@@ -98,16 +100,20 @@ function LoginPage({
   oauthError,
   mcp,
   device,
+  verifyEmail,
 }: {
   oauthError?: string
   mcp?: boolean
   device?: DeviceLogin
+  verifyEmail?: boolean
 }) {
   const [email, setEmail] = useState('')
   const [code, setCode] = useState('')
   const [sent, setSent] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [passkeyBusy, setPasskeyBusy] = useState(false)
+  const [passkeyError, setPasskeyError] = useState('')
   const [consent, setConsent] = useState<OAuthConsent>()
   const [consentError, setConsentError] = useState('')
   useEffect(() => {
@@ -128,7 +134,7 @@ function LoginPage({
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (busy) return
+    if (busy || passkeyBusy) return
     setBusy(true)
     setError('')
     try {
@@ -143,6 +149,19 @@ function LoginPage({
       setError(userMessage(err))
     } finally {
       setBusy(false)
+    }
+  }
+
+  async function signIn() {
+    if (busy || passkeyBusy) return
+    setPasskeyBusy(true)
+    setPasskeyError('')
+    try {
+      await signInWithPasskey()
+      window.location.assign(mcp ? '/login?mcp=true' : '/account')
+    } catch (err) {
+      setPasskeyError(passkeyMessage(err))
+      setPasskeyBusy(false)
     }
   }
 
@@ -258,6 +277,22 @@ function LoginPage({
                 )}
               </>
             )}
+            {!device && !verifyEmail && (!mcp || consent?.stage === 'sign-in') && (
+              <div className="form-stack passkey-sign-in">
+                <Button
+                  variant="outline"
+                  disabled={busy || passkeyBusy}
+                  onClick={() => void signIn()}
+                >
+                  {passkeyBusy ? '等待设备验证…' : '使用通行密钥登录'}
+                </Button>
+                {passkeyError && (
+                  <p className="error" role="alert">
+                    {passkeyError}
+                  </p>
+                )}
+              </div>
+            )}
             {!device && (!mcp || (consent && consent.stage !== 'approve')) && (
               <form
                 id="work-email"
@@ -299,7 +334,11 @@ function LoginPage({
                     {error}
                   </p>
                 )}
-                <Button type="submit" variant={sent ? 'solid' : 'outline'} disabled={busy}>
+                <Button
+                  type="submit"
+                  variant={sent ? 'solid' : 'outline'}
+                  disabled={busy || passkeyBusy}
+                >
                   {sent ? (busy ? '正在验证…' : '验证并登录') : busy ? '正在发送…' : '发送验证码'}
                 </Button>
                 {sent && (
