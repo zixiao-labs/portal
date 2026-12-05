@@ -39,7 +39,7 @@ pnpm typecheck
 docker compose exec postgres createdb -U portal portal_test  # 只需执行一次
 TEST_DATABASE_URL=postgresql://portal:portal@127.0.0.1:5432/portal_test \
   TEST_REDIS_URL=redis://127.0.0.1:6379 pnpm test
-pnpm test:action  # 需要 Python 3；验证发布 Action，不会发送真实请求
+pnpm test:action  # 需要 Python 3；验证文档发布和镜像部署脚本，不会发送真实请求
 pnpm test:visual # 需要 Docker；在与 CI 相同的 Linux/amd64 容器中构建并运行视觉测试
 ```
 
@@ -53,7 +53,9 @@ Nasti 2.11 的 Start 热更新暂时关闭；源文件变化后重新加载浏�
 
 **正式入口是 `https://zixiaolabs.com`。** 访问 `/` 会收到 `301` 并进入 `/login`；公开文档仍在 `/docs`。登录、文档的 canonical 和 sitemap 均指向裸域。生产仅允许在紫霄实验室授权域名部署，并拒绝与 `PORTAL_ORIGIN` 不符的 `Host`（HTTP 421）。`pnpm dev` 只用于本机开发。
 
-[Verify portal](.github/workflows/verify.yml) 在 PR 和 `main` 上运行 CI。仅当 `zixiao-labs/portal` 的 `main` 通过检查并主动启用 CD 后，才会构建对应提交的 Docker 镜像并经 SSH 发送给服务器，不需要镜像仓库或 PAT。容器只发布到 `127.0.0.1:3000`。部署检查 `/login` 和读取 PostgreSQL 的 `/sitemap.xml`。日常部署失败会恢复上一版 PostgreSQL 容器，但不会回退数据库。首次 SQLite 切换必须先在维护窗口通过阿里云 Workbench 备份，见[切换手册](deploy/database-cutover.md)；切换后失败不会自动重启 SQLite 旧版。公网 HTTPS 单独检查，证书或代理故障不会触发应用回滚。
+[Verify portal](.github/workflows/verify.yml) 在 PR 和 `main` 上运行 CI。仅当 `zixiao-labs/portal` 的 `main` 通过检查并主动启用 CD 后，才会构建对应提交的镜像并推送到组织私有的 `ghcr.io/zixiao-labs/portal`，以完整 Git SHA 标记。生产服务器按此次推送的镜像摘要拉取，而不是使用可变的 `latest` 标签。SSH 只传脚本、运行配置和临时拉取认证，不再上传或落盘镜像压缩包。容器只发布到 `127.0.0.1:3000`。
+
+部署日志记录镜像摘要、拉取进度、数据库预检、`/login` 和读取 PostgreSQL 的 `/sitemap.xml` 的 HTTP 检查结果，以及回滚和清理结果。日常部署失败会恢复上一版 PostgreSQL 容器，但不会回退数据库。首次 SQLite 切换必须先在维护窗口通过阿里云 Workbench 备份，见[切换手册](deploy/database-cutover.md)；切换后失败不会自动重启 SQLite 旧版。公网 HTTPS 单独检查，证书或代理故障不会触发应用回滚。
 
 已有 PostgreSQL schema 1、2 或 3 的实例须先按[数据库升级步骤](deploy/production-data.md#升级到-postgresql-schema-4)停机迁移，再启动支持 OAuth Refresh Token 的版本。本地已有数据库使用 `pnpm db:migrate`，不要重新运行 `pnpm db:setup`。
 
@@ -66,7 +68,7 @@ Nasti 2.11 的 Start 热更新暂时关闭；源文件变化后重新加载浏�
 ### Ubuntu 24.04：服务器和 Let's Encrypt
 
 1. **DNS 与防火墙。** 裸域 `@` 的 `A` 记录已指向 `8.219.216.152`，仅部署裸域不需要新增记录，也不需要 `_acme-challenge` TXT。没有可用公网 IPv6 就不要保留 `AAAA`；若已有 CAA 限制，须允许 `letsencrypt.org`。仅在打算提供 `www` 或旧 `portal` 子域时，才为该主机名另配 DNS、TLS 和跳转。云安全组和主机防火墙均放行公网 TCP `80`/`443`，以及 Actions runner 到部署 SSH 端口；不要开放 `3000`。标准 GitHub-hosted runner 不保证固定出口 IP。
-2. **Docker 与 SSH。** 安装 [Docker Engine 28+](https://docs.docker.com/engine/install/ubuntu/) 和 `curl`。创建专用 SSH 用户 `portal-deploy`，仅允许密钥登录。将专用部署密钥的**公钥**放入该用户的 `~/.ssh/authorized_keys`（可用 `restrict` 前缀）；确认该用户登录后可执行 `docker info`，且 `127.0.0.1:3000` 未被其他服务占用。若用 rootful Docker，`docker` 组等同于主机 root 权限；不要复用个人 SSH 密钥。用 `uname -m` 确认服务器架构。
+2. **Docker 与 SSH。** 安装 [Docker Engine 28+](https://docs.docker.com/engine/install/ubuntu/) 和 `curl`。创建专用 SSH 用户 `portal-deploy`，仅允许密钥登录。将专用部署密钥的**公钥**放入该用户的 `~/.ssh/authorized_keys`（可用 `restrict` 前缀）；确认该用户登录后可执行 `docker info`，且 `127.0.0.1:3000` 未被其他服务占用。若用 rootful Docker，`docker` 组等同于主机 root 权限；不要复用个人 SSH 密钥。用 `uname -m` 确认服务器架构，并确认 Docker 可以通过出站 HTTPS 访问 `ghcr.io` 及其镜像层下载端点。
 3. **Caddy。** 按 [Caddy 官方 Ubuntu 安装说明](https://caddyserver.com/docs/install#debian-ubuntu-raspbian)安装 systemd 服务。若 80/443 已有 Nginx、Apache 或其他代理，不要直接停用或覆盖现有站点，先安排代理迁移。独立服务器可执行以下命令；已有 Caddy 时，把 [站点配置](deploy/Caddyfile)合并进现有配置。
 
    ```sh
@@ -86,6 +88,8 @@ Nasti 2.11 的 Start 热更新暂时关闭；源文件变化后重新加载浏�
 | --- | --- |
 | `DEPLOY_SSH_KEY` | 专用 SSH 私钥全文；无人值守部署使用无口令密钥 |
 | `DEPLOY_SSH_KNOWN_HOSTS` | 从服务器控制台核实的 SSH 主机公钥行，格式 `主机名 ssh-ed25519 公钥内容`；公钥可从 `/etc/ssh/ssh_host_ed25519_key.pub` 读取。主机名须与 SSH 连接目标一致，非 22 端口用 `[主机名]:端口` |
+| `GHCR_PUSH_TOKEN` | GHCR 发布账号的 classic PAT，仅授权 `write:packages` 及其所含的 `read:packages`，不要授权 `repo` |
+| `GHCR_PULL_TOKEN` | 同一账号的另一枚 classic PAT，仅授权 `read:packages` |
 | `PORTAL_SECRET` | `openssl rand -hex 32` 生成。已有部署沿用原值，不要每次发版都更换 |
 | `DATABASE_URL` | Portal 容器能访问的私网 PostgreSQL 连接 URL。远程连接使用 `sslmode=verify-full`，并配置可验证的服务端证书 |
 | `REDIS_URL` | Portal 容器能访问的私网 Redis 连接 URL。远程连接使用 `rediss://` 和专用 ACL 用户 |
@@ -95,15 +99,17 @@ Nasti 2.11 的 Start 热更新暂时关闭；源文件变化后重新加载浏�
 | `SMTP_USER` | SMTP 登录用户名，阿里企业邮箱填完整邮箱地址 |
 | `SMTP_PASSWORD` | SMTP 客户端安全密码原文，无需 URL 编码或额外加引号 |
 
+在 `production` 的 **Variables** 设置 `GHCR_USER` 为专用组织成员账号；组织要求 SSO 时，为两枚 PAT 授权。该账号需要创建私有包的权限，若包已存在则需要包的 Write 权限。首次推送默认创建 **Private** 包。源码仓库是公开的：保持镜像包 **Private**，只给需要访问的组织成员或团队授权，不要让包继承公开仓库权限，也不要在包的 **Manage Actions access** 中添加公开仓库（[GitHub Packages 权限说明](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility)）。推送凭据只在 Actions runner 使用；服务器仅收到只读凭据，拉取结束即删除临时 Docker 配置，无需在主机上预先 `docker login`。
+
 如果 PostgreSQL 和 Redis 安装在同一台轻量服务器上，使用[同机数据服务手册](deploy/production-data.md)中的容器内连接地址，并在 `production` 环境配置 `PORTAL_DATA_NETWORK=zixiao-portal-backend`。异机部署不需要此变量。
 
 默认通过 `portal-deploy@zixiaolabs.com:22` 连接。需要变更时，在 `production` 环境的 **Variables** 设置 `DEPLOY_USER`、`DEPLOY_HOST`（DNS 名或 IPv4）、`DEPLOY_PORT`。ARM64（`aarch64`）服务器需要在 **仓库级 Actions Variables** 设置 `PORTAL_DEPLOY_ARCH=arm64`；`x86_64` 无需设置。准备就绪后，在同一仓库级位置设置 `PORTAL_DEPLOY_ENABLED=true`，然后在 Actions → **Verify portal** 选择 `main` 手动运行，或等下一次推送到 `main`。运行时凭证经 SSH 传入，不需要预先创建服务器 `.env` 文件；服务器上拥有 Docker 权限的用户仍可读取运行时环境。
 
-JWT 沿用 `PORTAL_SECRET` 派生签名密钥，GitHub 绑定沿用现有 OAuth App 及回调地址；文档发布也不需要新建 Secret。镜像的 SSH 发布与文档的 OIDC 发布是两条链路，保留现有 SSH、OAuth 和 SMTP 配置。
+JWT 沿用 `PORTAL_SECRET` 派生签名密钥，GitHub 绑定沿用现有 OAuth App 及回调地址；文档发布也不需要新建 Secret。镜像部署与文档的 OIDC 发布是两条链路，保留现有 SSH、OAuth 和 SMTP 配置。
 
 第三方 OAuth 复用现有 `PORTAL_SECRET`，不需要额外配置 GitHub OAuth App 或 Secret。生产应用不在启动时创建或导入数据库。新环境先在空库运行 `node scripts/db.mjs setup`（也可在发布镜像内执行）；已有 SQLite 环境不要先建表，按[切换手册](deploy/database-cutover.md)导入。
 
-上线后检查 `curl -I http://zixiaolabs.com/`（跳转 HTTPS）、`curl -i https://zixiaolabs.com/`（`301` 到 `/login`）、`https://zixiaolabs.com/sitemap.xml`，并实测 GitHub 登录、邮箱验证码与文档发布。配置 PostgreSQL 定期备份并演练恢复；Redis 不是数据源，不需要用它恢复文档。若中断留下 `zixiao-portal-previous`，先用 `docker ps -a` 确认状态，再按切换手册恢复。定期检查磁盘并清理不再使用的旧镜像。
+上线后检查 `curl -I http://zixiaolabs.com/`（跳转 HTTPS）、`curl -i https://zixiaolabs.com/`（`301` 到 `/login`）、`https://zixiaolabs.com/sitemap.xml`，并实测 GitHub 登录、邮箱验证码与文档发布。配置 PostgreSQL 定期备份并演练恢复；Redis 不是数据源，不需要用它恢复文档。若中断留下 `zixiao-portal-previous`，先用 `docker ps -a` 确认状态，再按切换手册恢复。健康检查通过后，脚本尝试移除刚替换的 Portal 镜像在本机的引用，不会清理其他镜像或数据卷。服务器仍需为拉取新版本及短暂保留回滚版本预留空间；更早遗留的镜像应核实无容器使用后再单独清理。
 
 ### GitHub OAuth App
 

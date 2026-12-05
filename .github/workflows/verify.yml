@@ -74,8 +74,6 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - name: Build the production image
-        run: docker build --tag "zixiao-portal:$GITHUB_SHA" .
       - name: Skip commits superseded while CI was running
         id: current
         env:
@@ -87,9 +85,62 @@ jobs:
           else
             echo 'Skipping an older commit; main has moved on.'
           fi
-      - name: Deploy over SSH
+      - name: Publish the production image to private GHCR
         if: steps.current.outputs.deploy == 'true'
+        id: publish
         env:
+          GHCR_USER: ${{ vars.GHCR_USER }}
+          GH_TOKEN: ${{ secrets.GHCR_PUSH_TOKEN }}
+          PORTAL_DEPLOY_ARCH: ${{ vars.PORTAL_DEPLOY_ARCH }}
+        run: |
+          : "${GHCR_USER:?Set the production GHCR_USER variable}"
+          : "${GH_TOKEN:?Set the production GHCR_PUSH_TOKEN secret}"
+          if visibility=$(gh api "/orgs/$GITHUB_REPOSITORY_OWNER/packages/container/portal" --jq .visibility 2>&1); then
+            if [[ "$visibility" != private ]]; then
+              echo 'Refusing to publish to a GHCR package that is not private.' >&2
+              exit 1
+            fi
+          elif [[ "$visibility" == *' (HTTP 404)' ]]; then
+            echo 'Package not found or not accessible. GHCR creates new packages as private.'
+          else
+            printf 'Could not check GHCR package visibility: %s\n' "$visibility" >&2
+            exit 1
+          fi
+
+          arch=amd64
+          if [[ "$PORTAL_DEPLOY_ARCH" == arm64 ]]; then arch=arm64; fi
+          image="ghcr.io/zixiao-labs/portal:$GITHUB_SHA"
+          export DOCKER_CONFIG
+          DOCKER_CONFIG=$(mktemp -d)
+          trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
+          # Keep the login in this config rather than a system credential helper.
+          printf '{"auths":{"ghcr.io":{}}}\n' > "$DOCKER_CONFIG/config.json"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GHCR_USER" --password-stdin
+          echo "Building and pushing $image for linux/$arch."
+          docker buildx build --platform "linux/$arch" --tag "$image" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --metadata-file "$DOCKER_CONFIG/build.json" --push .
+          digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' "$DOCKER_CONFIG/build.json")
+          echo "Published $image ($digest)."
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - name: Recheck main before touching production
+        if: steps.current.outputs.deploy == 'true'
+        id: ready
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          head_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          if [[ "$head_sha" == "$GITHUB_SHA" ]]; then
+            echo 'deploy=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'Image published; skipping deployment because main has moved on.'
+          fi
+      - name: Deploy over SSH
+        if: steps.ready.outputs.deploy == 'true'
+        env:
+          PORTAL_IMAGE_DIGEST: ${{ steps.publish.outputs.digest }}
+          GHCR_USER: ${{ vars.GHCR_USER }}
+          GHCR_PULL_TOKEN: ${{ secrets.GHCR_PULL_TOKEN }}
           DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
           DEPLOY_PORT: ${{ vars.DEPLOY_PORT }}
           DEPLOY_USER: ${{ vars.DEPLOY_USER }}
@@ -110,10 +161,11 @@ jobs:
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
           SMTP_FROM: ${{ vars.SMTP_FROM }}
           SMTP_FROM_NAME: ${{ vars.SMTP_FROM_NAME }}
-        run: bash scripts/send-portal-deployment.sh "$GITHUB_SHA"
+        run: bash scripts/send-portal-deployment.sh "$GITHUB_SHA" "$PORTAL_IMAGE_DIGEST"
       - name: Verify public HTTPS
-        if: steps.current.outputs.deploy == 'true'
+        if: steps.ready.outputs.deploy == 'true'
         run: |
+          echo 'Checking https://zixiaolabs.com/login through the public HTTPS proxy.'
           status=$(curl --fail --silent --show-error --output /dev/null --write-out '%{http_code}' \
             --retry 12 --retry-all-errors --retry-delay 5 --max-time 10 --retry-max-time 120 \
             https://zixiaolabs.com/login)
@@ -121,3 +173,4 @@ jobs:
             echo "Expected HTTP 200 for the public login page, got $status." >&2
             exit 1
           fi
+          echo "Public login page returned HTTP $status."
