@@ -51,7 +51,7 @@ export function AccountPage() {
         : '')
 
   return (
-    <main className="workspace" id="main">
+    <main className="workspace account-workspace" id="main">
       <header className="workspace-head">
         <h1>个人中心</h1>
         {account && (
@@ -79,43 +79,45 @@ export function AccountPage() {
       )}
       {!account && !error && <p role="status">正在读取账户…</p>}
       {account && (
-        <section className="sheet account-sheet">
-          <h2>账户信息</h2>
-          <dl className="account-details">
-            <div>
-              <dt>已验证邮箱</dt>
-              <dd>{account.email}</dd>
-            </div>
-            <div>
-              <dt>账户类型</dt>
-              <dd>{account.adminAccess ? '管理员' : account.employee ? '员工' : '访客'}</dd>
-            </div>
-            <div>
-              <dt>GitHub</dt>
-              <dd>{account.github ? '已关联' : '未关联'}</dd>
-            </div>
-          </dl>
-          {account.employee && !account.github && (
-            <div className="account-link">
-              <p className="muted">绑定后可用 GitHub 登录，门户的工作邮箱不会改变。</p>
-              <Button
-                variant="solid"
-                disabled={busy}
-                onClick={() =>
-                  void act(async () => {
-                    const result = await requestJson<{ url: string }>(
-                      '/api/auth/github/link',
-                      'POST',
-                    )
-                    window.location.assign(result.url)
-                  })
-                }
-              >
-                <LogoGithub aria-hidden width={18} height={18} /> 绑定 GitHub
-              </Button>
-            </div>
-          )}
-          {account.adminAccess === 'email-required' && <AdminVerification />}
+        <div className="sheet account-sheet">
+          <section>
+            <h2>账户信息</h2>
+            <dl className="account-details">
+              <div>
+                <dt>已验证邮箱</dt>
+                <dd>{account.email}</dd>
+              </div>
+              <div>
+                <dt>账户类型</dt>
+                <dd>{account.adminAccess ? '管理员' : account.employee ? '员工' : '访客'}</dd>
+              </div>
+              <div>
+                <dt>GitHub</dt>
+                <dd>{account.github ? '已关联' : '未关联'}</dd>
+              </div>
+            </dl>
+            {account.employee && !account.github && (
+              <div className="account-link">
+                <p className="muted">绑定后可用 GitHub 登录，门户的工作邮箱不会改变。</p>
+                <Button
+                  variant="solid"
+                  disabled={busy}
+                  onClick={() =>
+                    void act(async () => {
+                      const result = await requestJson<{ url: string }>(
+                        '/api/auth/github/link',
+                        'POST',
+                      )
+                      window.location.assign(result.url)
+                    })
+                  }
+                >
+                  <LogoGithub aria-hidden width={18} height={18} /> 绑定 GitHub
+                </Button>
+              </div>
+            )}
+            {account.adminAccess === 'email-required' && <AdminVerification />}
+          </section>
           <AccountPasskeys />
           <div className="account-links">
             {account.employee && (
@@ -132,7 +134,7 @@ export function AccountPage() {
               浏览文档库 <ArrowRight aria-hidden width={16} height={16} />
             </Link>
           </div>
-        </section>
+        </div>
       )}
     </main>
   )

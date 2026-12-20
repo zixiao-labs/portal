@@ -1,8 +1,8 @@
-import { ArrowRight, LogoGithub } from '@gravity-ui/icons'
+import { ArrowRight, BookOpen, Fingerprint, LogoGithub } from '@gravity-ui/icons'
 import { Link, getRouteApi } from '@tanstack/react-router'
 import { Button, TextField } from '@zixiao-labs/ui-kits-react'
 import { useEffect, useState, type FormEvent } from 'react'
-import logo from '../../assets/zixiao-logo-2.svg?url'
+import dawn from '../../assets/zixiao-dawn.webp?url'
 import {
   oauthConsentPath,
   oauthDeviceVerifyPath,
@@ -168,11 +168,7 @@ function LoginPage({
   return (
     <main className="login-stage" id="main">
       <div className="login-frame">
-        <div className="login-identity" aria-hidden="true">
-          <img src={logo} alt="" width="128" height="128" />
-          <p>紫霄实验室</p>
-          <span lang="en">Zixiao Laboratories</span>
-        </div>
+        <img className="login-art" src={dawn} alt="" width="864" height="1080" />
         <section className="login-surface" aria-labelledby="login-title">
           <div className="login-content">
             <h1 id="login-title">
@@ -261,14 +257,14 @@ function LoginPage({
             ) : (
               <>
                 <p className="login-lede" id="github-description">
-                  首次使用 GitHub 登录会创建账户
+                  首次使用 GitHub 登录会自动创建账户。
                 </p>
                 <a
                   className="github-button"
                   href="/api/auth/github"
                   aria-describedby="github-description"
                 >
-                  <LogoGithub aria-hidden width={18} height={18} /> 使用 GitHub 登录
+                  <LogoGithub aria-hidden width={20} height={20} /> 使用 GitHub 登录
                 </a>
                 {githubError && (
                   <p className="error github-error" role="alert">
@@ -284,6 +280,7 @@ function LoginPage({
                   disabled={busy || passkeyBusy}
                   onClick={() => void signIn()}
                 >
+                  <Fingerprint aria-hidden width={20} height={20} />
                   {passkeyBusy ? '等待设备验证…' : '使用通行密钥登录'}
                 </Button>
                 {passkeyError && (
@@ -326,6 +323,7 @@ function LoginPage({
                     isRequired
                     value={email}
                     onChange={setEmail}
+                    placeholder="name@zixiaolabs.com"
                     description="仅限 @zixiaolabs.com 邮箱"
                   />
                 )}
@@ -356,6 +354,7 @@ function LoginPage({
               </form>
             )}
             <Link to="/docs" className="quiet-link login-docs">
+              <BookOpen aria-hidden width={16} height={16} />
               浏览公开文档 <ArrowRight aria-hidden width={16} height={16} />
             </Link>
           </div>

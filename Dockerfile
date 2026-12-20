@@ -1,6 +1,6 @@
 FROM node:24-bookworm-slim AS base
 WORKDIR /app
-RUN npm install --global pnpm@12.21.0
+RUN npm install --global pnpm@12.30.1
 
 FROM base AS build
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./

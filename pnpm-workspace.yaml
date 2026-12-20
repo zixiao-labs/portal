@@ -2,13 +2,8 @@ allowBuilds:
   '@vgpu/adapter-node': true
   webgpu: true
 minimumReleaseAgeExclude:
-  - '@tanstack/query-core@5.108.4'
-  - '@tanstack/query-devtools@5.108.4'
-  - '@tanstack/react-query-devtools@5.108.4'
-  - '@tanstack/react-query@5.108.4'
-  - '@nasti-toolchain/nasti@2.11.0 || 2.11.1'
-  - '@zixiao-labs/ui-kits-react@0.2.1'
-  - '@lightning-js/lightning@3.2.0 || 3.2.1'
+  - '@nasti-toolchain/nasti@3.3.1'
+  - '@zixiao-labs/ui-kits-react@0.5.2'
 permissions:
   '@lightning-js/lightning':
     skills: true
@@ -20,7 +15,3 @@ permissions:
     skills: [migrate-from-nextjs, react-start]
   '@zixiao-labs/ui-kits-react':
     skills: true
-skills:
-  dirs:
-    - .agents/skills
-    - .claude/skills

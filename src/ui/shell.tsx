@@ -1,6 +1,5 @@
-import { BookOpen, Palette, Person } from '@gravity-ui/icons'
+import { BookOpen, Person } from '@gravity-ui/icons'
 import { Link } from '@tanstack/react-router'
-import { themePresets } from '@zixiao-labs/ui-kits-react/theme'
 import { useEffect, useState } from 'react'
 import logo from '../../assets/zixiao-logo-2.svg?url'
 import {
@@ -9,9 +8,9 @@ import {
   defaults,
   storageKey,
   storedAppearance,
-  styles,
   type Appearance,
 } from './appearance'
+import { AppearancePanel } from './appearance-panel'
 
 export function Footer() {
   const [preference, setPreference] = useState<Appearance>()
@@ -36,54 +35,11 @@ export function Footer() {
       /* Optional preference. */
     }
   }
+
   return (
     <footer className="site-footer">
       <span>© Zixiao Laboratories · 紫霄实验室</span>
-      <details className="appearance">
-        <summary>
-          <Palette aria-hidden width={16} height={16} /> 外观
-        </summary>
-        <div className="appearance-fields">
-          <label>
-            配色
-            <select
-              value={appearance.palette}
-              onChange={(event) => update({ palette: event.target.value as Appearance['palette'] })}
-            >
-              {Object.entries(themePresets).map(([key, value]) => (
-                <option key={key} value={key}>
-                  {value.name}
-                </option>
-              ))}
-              <option value="native">组件原色</option>
-            </select>
-          </label>
-          <label>
-            组件风格
-            <select
-              value={appearance.style}
-              onChange={(event) => update({ style: event.target.value as Appearance['style'] })}
-            >
-              {Object.entries(styles).map(([key, value]) => (
-                <option key={key} value={key}>
-                  {value}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label>
-            明暗
-            <select
-              value={appearance.mode}
-              onChange={(event) => update({ mode: event.target.value as Appearance['mode'] })}
-            >
-              <option value="system">跟随系统</option>
-              <option value="light">浅色</option>
-              <option value="dark">深色</option>
-            </select>
-          </label>
-        </div>
-      </details>
+      <AppearancePanel appearance={appearance} update={update} />
     </footer>
   )
 }

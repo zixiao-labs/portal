@@ -21,7 +21,7 @@ npx skills add zixiao-labs/portal --skill portal-mcp --skill portal-docs-publish
 
 ## 本地工具链
 
-需要 Node.js 24、pnpm 12.21.0 和 PostgreSQL。Nasti 原生构建 TanStack Start；`@tanstack/react-start`、路由生成器、Start 编译器按 Nasti 支持版本锁定，升级时要同时验证开发与服务端产物。Redis 缓存公开文档索引、集合和文章，默认 5 分钟过期；不可用时回读 PostgreSQL。会话、验证码、权限和凭据不进入 Redis。
+需要 Node.js 24、pnpm 12.30.1 和 PostgreSQL。Nasti 原生构建 TanStack Start；Nasti、React Start、React Router、路由生成器和 Start 编译器按兼容版本一起锁定，升级时要同时验证开发与服务端产物。Redis 缓存公开文档索引、集合和文章，默认 5 分钟过期；不可用时回读 PostgreSQL。会话、验证码、权限和凭据不进入 Redis。
 
 ```sh
 pnpm install --frozen-lockfile
@@ -43,7 +43,9 @@ pnpm test:action  # 需要 Python 3；验证文档发布和镜像部署脚本，
 pnpm test:visual # 需要 Docker；在与 CI 相同的 Linux/amd64 容器中构建并运行视觉测试
 ```
 
-Nasti 2.11 的 Start 热更新暂时关闭；源文件变化后重新加载浏览器即可。视觉测试统一使用容器中的 Chromium 和字体，避免不同系统的渲染差异影响基线。原图写到 `artifacts/`；有意修改界面时，先检查原图，再运行 `pnpm test:visual --update` 更新基线。
+为使开发时的客户端和 SSR 资源地址一致，Start 热更新暂时关闭；源文件变化后重新加载浏览器即可。视觉测试统一使用容器中的 Chromium 和字体，避免不同系统的渲染差异影响基线。原图写到 `artifacts/`；有意修改界面时，先检查原图，再运行 `pnpm test:visual --update` 更新基线。
+
+生产构建只对客户端开启 Inline Chunks。`nasti.config.ts` 中的 `maxSize` 按压缩前的模块大小计算；设为 `0` 可关闭内联做对照。`dist/client/modulepreload.txt` 由构建生成，HTTP 服务用它并行加载入口的静态依赖，不预取其他页面。对比时使用相同的浏览器、缓存和网络设置，分别检查 `/login`、`/docs` 的 JS 请求数、传输量和 LCP；减少请求可能会增加重复代码。
 
 `pnpm dev` 不注册 Service Worker，避免干扰重新构建；`pnpm test:visual` 会用生产构建检查 PWA 安装条件、断网提示和恢复联网后的重试。
 
