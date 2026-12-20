@@ -10,7 +10,7 @@
 }
 
 .doc-catalog {
-  --page-width: 928px;
+  --page-width: 1000px;
 }
 
 .doc-catalog-head {
@@ -18,16 +18,13 @@
   flex-wrap: wrap;
   justify-content: space-between;
   align-items: end;
-  gap: 12px 24px;
-  padding: 20px clamp(16px, 3vw, 32px);
-  border-radius: var(--zx-radius-lg);
-  background: var(--doc-tint);
+  gap: 20px 32px;
+  margin-bottom: clamp(20px, 4vw, 40px);
 }
 
-.doc-eyebrow {
-  margin: 0 0 8px;
-  color: var(--doc-accent);
-  font: 600 13px/1.5 var(--zx-font);
+.doc-catalog-head > div:first-child {
+  flex: 1 1 16rem;
+  min-width: 0;
 }
 
 .docs-page h1 {
@@ -99,13 +96,15 @@
 .doc-toolbar {
   display: flex;
   flex-wrap: wrap;
-  align-items: end;
+  align-items: center;
+  justify-content: space-between;
   gap: 8px 24px;
-  margin-block: 24px 12px;
+  margin-bottom: 12px;
 }
 
 .doc-search {
-  width: min(100%, 23rem);
+  flex: 1 1 24rem;
+  max-width: 100%;
 }
 
 .doc-search .zx-input-group {
@@ -123,11 +122,9 @@
 }
 
 .doc-result-count {
-  margin: 0 0 0 auto;
-  padding-block: 6px;
+  margin: 0;
   color: var(--zx-muted);
-  font-size: 14px;
-  line-height: 1.5;
+  font: 500 14px/1.5 var(--zx-font);
 }
 
 .doc-results {
@@ -156,26 +153,26 @@
 .doc-group {
   min-width: 0;
   background: var(--zx-surface-raised);
-  border: 1px solid var(--zx-border);
   border-radius: var(--zx-radius-lg);
+  box-shadow: 0 4px 20px rgb(48 25 68 / 5%);
 }
 
 .doc-group-heading {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 4px clamp(12px, 3vw, 24px);
+  padding: 8px clamp(12px, 3vw, 24px);
   border-bottom: 1px solid var(--zx-border);
-  background: var(--doc-tint);
-  border-radius: var(--zx-radius-lg) var(--zx-radius-lg) 0 0;
 }
 
 .doc-folder-mark {
   display: inline-grid;
   flex: none;
   place-items: center;
-  width: 28px;
-  height: 28px;
+  width: 32px;
+  height: 32px;
+  background: var(--doc-tint);
+  border-radius: var(--zx-radius);
   color: var(--doc-accent);
 }
 
@@ -194,8 +191,13 @@
   display: inline-flex;
   align-items: center;
   min-height: 44px;
+  text-decoration: none;
+}
+
+.doc-group-heading a:hover {
+  color: var(--doc-accent);
+  text-decoration: underline;
   text-underline-offset: 4px;
-  text-decoration-color: var(--zx-muted);
 }
 
 .doc-group-count {
@@ -213,7 +215,7 @@
 }
 
 .doc-list {
-  padding: 4px clamp(8px, 2vw, 16px);
+  padding: 8px clamp(8px, 2vw, 16px);
 }
 
 .doc-list li + li {
@@ -254,7 +256,7 @@
 
 .doc-row-copy {
   display: grid;
-  gap: 4px;
+  gap: 6px;
   line-height: 1.5;
 }
 

@@ -1,10 +1,13 @@
+import { readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
+import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import sirv from 'sirv'
 import { acceptsHost } from '../src/deployment.mjs'
 
 export function servePortal(handler, { origin, assets }) {
+  const preloads = readFileSync(join(assets, 'modulepreload.txt'), 'utf8')
   const staticFiles = sirv(assets, {
     etag: true,
     gzip: true,
@@ -64,6 +67,8 @@ export function servePortal(handler, { origin, assets }) {
       }
       if (response.headers.has('set-cookie'))
         res.setHeader('Set-Cookie', response.headers.getSetCookie())
+      if (preloads && response.headers.get('content-type')?.startsWith('text/html'))
+        res.appendHeader('Link', preloads)
       res.statusCode = response.status
       if (response.body && req.method !== 'HEAD')
         await pipeline(Readable.fromWeb(response.body), res)

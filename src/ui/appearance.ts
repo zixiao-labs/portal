@@ -1,4 +1,4 @@
-import { createTheme, themePresets, zixiaoDarkColors } from '@zixiao-labs/ui-kits-react/theme'
+import { themePresets } from '@zixiao-labs/ui-kits-react/theme'
 
 export const styles = {
   hepo: '鹤坡',
@@ -59,21 +59,3 @@ export function applyAppearance({ palette, style, mode }: Appearance, systemDark
 // Run the same preference rules in the head before the first paint. Both functions
 // are self-contained so this script can also run before the client bundle arrives.
 export const appearanceScript = `(${applyAppearance.toString()})((${readAppearance.toString()})(${JSON.stringify(config)}),matchMedia(${JSON.stringify(colorSchemeQuery)}).matches)`
-
-// Ship both modes so the head script only needs to select attributes, not generate
-// colors. Keep shape tokens from the chosen component style.
-export const paletteCss = Object.entries(themePresets)
-  .flatMap(([name, preset]) =>
-    (['light', 'dark'] as const).map((mode) => {
-      const tokens = createTheme(
-        { ...preset, darkColors: name === 'zixiao' ? zixiaoDarkColors : undefined },
-        mode === 'dark',
-      )
-      const colors = Object.entries(tokens)
-        .filter(([key]) => !key.startsWith('--zx-radius'))
-        .map(([key, value]) => `${key}:${value}`)
-        .join(';')
-      return `:root[data-portal-palette="${name}"][data-zx-color-mode="${mode}"]{${colors}}`
-    }),
-  )
-  .join('\n')

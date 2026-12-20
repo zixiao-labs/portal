@@ -2,7 +2,7 @@ FROM node:24.22.3-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde6
 WORKDIR /app
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright
 
-RUN npm install --global pnpm@12.21.0
+RUN npm install --global pnpm@12.30.1
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 RUN pnpm install --frozen-lockfile
 RUN pnpm exec playwright install --with-deps --only-shell chromium \

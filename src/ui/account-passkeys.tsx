@@ -62,8 +62,8 @@ export function AccountPasskeys() {
   }
 
   return (
-    <section className="account-link account-passkeys" aria-labelledby="passkeys-title">
-      <h3 id="passkeys-title">通行密钥（Passkey）</h3>
+    <section className="account-passkeys" aria-labelledby="passkeys-title">
+      <h2 id="passkeys-title">通行密钥（Passkey）</h2>
       <p className="muted">绑定后，可以用设备解锁或安全密钥登录，无需邮箱验证码或 GitHub。</p>
       {keys ? (
         <>

@@ -231,16 +231,55 @@ test('desktop and mobile login keep all sign-in options visible and themed', asy
       await page.getByLabel('工作邮箱').fill('visitor@example.org')
       await page.getByRole('button', { name: '发送验证码' }).click()
       expect(await page.getByRole('alert').textContent()).toContain('仅限 @zixiaolabs.com')
-      await page.locator('summary').click()
-      expect(await page.getByLabel('组件风格').locator('option').count()).toBe(7)
-      expect(await page.getByLabel('配色').locator('option').count()).toBe(10)
-      await page.getByLabel('组件风格').selectOption('endfield')
-      await page.getByLabel('明暗').selectOption('dark')
+      await page.getByRole('button', { name: '外观' }).click()
+      await page.getByRole('button', { name: /组件风格/ }).click()
+      const options = page.getByRole('listbox').getByRole('option')
+      await options.first().waitFor()
+      expect(await options.count()).toBe(7)
+      await page.getByRole('option', { name: 'Endfield' }).click()
+      await page.getByRole('button', { name: /明暗/ }).click()
+      await page.getByRole('option', { name: '深色' }).click()
       await page.reload()
       await page.locator('[data-zx-style="endfield"][data-zx-color-mode="dark"]').waitFor()
     } finally {
       await page.close()
     }
+  }
+})
+
+test('the appearance picker supports keyboard selection, dismissal and focus restoration', async () => {
+  const page = await browser!.newPage({
+    viewport: { width: 390, height: 844 },
+    colorScheme: 'light',
+    reducedMotion: 'reduce',
+  })
+  try {
+    await page.goto(`${origin}/login`)
+    const trigger = page.getByRole('button', { name: '外观', exact: true })
+    await trigger.press('Enter')
+    const panel = page.getByRole('dialog', { name: '外观设置' })
+    const palette = panel.getByRole('button', { name: /配色/ })
+    await palette.press('Enter')
+    const menu = page.getByRole('listbox')
+    await menu.getByRole('option', { name: '紫霄', selected: true }).waitFor()
+    expect(await menu.getByRole('option').count()).toBe(10)
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390)
+    await screenshot(page, 'appearance-palette-mobile')
+    await page.keyboard.press('ArrowDown')
+    await page.keyboard.press('Enter')
+    await page.locator('html[data-portal-palette="pine"]').waitFor({ state: 'attached' })
+    await palette.press('Enter')
+    await menu.getByRole('option', { name: '松林', selected: true }).waitFor()
+    await page.keyboard.press('Escape')
+    await menu.waitFor({ state: 'hidden' })
+    await palette.and(page.locator(':focus')).waitFor()
+    await page.keyboard.press('Escape')
+    await panel.waitFor({ state: 'hidden' })
+    await trigger.and(page.locator(':focus')).waitFor()
+    await page.reload()
+    expect(await page.locator('html').getAttribute('data-portal-palette')).toBe('pine')
+  } finally {
+    await page.close()
   }
 })
 
@@ -386,16 +425,19 @@ test('appearance follows live system changes unless explicitly overridden', asyn
     await expectMode(page, 'light')
     await page.emulateMedia({ colorScheme: 'dark' })
     await expectMode(page, 'dark')
-    await page.locator('.appearance summary').click()
-    const mode = page.getByLabel('明暗')
-    expect(await mode.inputValue()).toBe('system')
-    await mode.selectOption('light')
+    const trigger = page.getByRole('button', { name: '外观' })
+    const mode = page.getByRole('button', { name: /明暗/ })
+    await trigger.click()
+    await mode.click()
+    await page.getByRole('option', { name: '跟随系统', selected: true }).waitFor()
+    await page.getByRole('option', { name: '浅色' }).click()
     await expectMode(page, 'light')
     await page.reload()
     await expectMode(page, 'light')
-    await page.locator('.appearance summary').click()
-    await mode.locator('option[value="light"]:checked').waitFor({ state: 'attached' })
-    await mode.selectOption('system')
+    await trigger.click()
+    await mode.click()
+    await page.getByRole('option', { name: '浅色', selected: true }).waitFor()
+    await page.getByRole('option', { name: '跟随系统' }).click()
     await expectMode(page, 'dark')
     await page.emulateMedia({ colorScheme: 'light' })
     await expectMode(page, 'light')
@@ -665,6 +707,25 @@ test('public documents render with SEO, route to an article, and can be searched
   } finally {
     await page.close()
   }
+})
+
+test('HTML preloads the hydration dependencies without eagerly loading other routes', async () => {
+  const response = await fetch(`${origin}/login`)
+  const links = response.headers.get('link') ?? ''
+  const scripts = Array.from(links.matchAll(/<([^>]+)>; rel=modulepreload/g), (match) => match[1])
+  expect(scripts.length).toBeGreaterThan(0)
+  expect(new Set(scripts).size).toBe(scripts.length)
+  for (const script of scripts) {
+    expect(script).toMatch(/^\/assets\/[^/]+\.js$/)
+    expect(script).not.toMatch(
+      /\/(account|admin|oauth-apps|document-catalog|gpu-shadow|glass-optics)/,
+    )
+    const asset = await fetch(origin + script)
+    expect(asset.status).toBe(200)
+    expect(asset.headers.get('content-type')).toMatch(/javascript/)
+    expect(asset.headers.get('link')).toBeNull()
+  }
+  expect((await fetch(`${origin}/api/account`)).headers.get('link')).toBeNull()
 })
 
 test('public documents serve build assets compressed when the browser accepts gzip', async () => {

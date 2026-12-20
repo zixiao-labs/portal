@@ -104,22 +104,13 @@ function Catalog({
       {collection && <DocBreadcrumb collection={collection.name} current />}
       <header className="doc-catalog-head">
         <div>
-          <p className="doc-eyebrow">{collection ? '仓库文档' : '紫霄实验室 / 技术资料'}</p>
           <h1>{collection?.name ?? '文档库'}</h1>
           <p className="doc-catalog-meta">
             {!collection && <>{collections.length} 个仓库 · </>}
             {articles.length} 篇公开文档
           </p>
         </div>
-        {collection && (
-          <a className="doc-resource" href={llmsPath(collection.name)}>
-            <FileText aria-hidden /> <span>llms.txt</span>
-            <ArrowRight className="doc-row-arrow" aria-hidden />
-          </a>
-        )}
-      </header>
-      {articles.length > 0 && (
-        <div className="doc-toolbar">
+        {articles.length > 0 && (
           <SearchField
             className="doc-search"
             label={collection ? '搜索仓库文档' : '搜索文档'}
@@ -127,9 +118,19 @@ function Catalog({
             value={filter}
             onChange={setFilter}
           />
+        )}
+      </header>
+      {(collection || articles.length > 0) && (
+        <div className="doc-toolbar">
           <p className="doc-result-count" role="status">
             {terms.length ? `找到 ${count} 篇文档` : collection ? '全部文档' : '按仓库浏览'}
           </p>
+          {collection && (
+            <a className="doc-resource" href={llmsPath(collection.name)}>
+              <FileText aria-hidden /> <span>llms.txt</span>
+              <ArrowRight className="doc-row-arrow" aria-hidden />
+            </a>
+          )}
         </div>
       )}
       <div className="doc-results">{results}</div>
