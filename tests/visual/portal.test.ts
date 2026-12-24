@@ -709,6 +709,33 @@ test('public documents render with SEO, route to an article, and can be searched
   }
 })
 
+for (const style of ['clean', 'soft']) {
+  test(`${style} uses container corners rather than pills for multiline document content`, async () => {
+    const page = await browser!.newPage({ viewport: { width: 375, height: 812 } })
+    try {
+      await page.addInitScript((style) => {
+        localStorage.setItem('zixiao-portal-appearance', JSON.stringify({ style }))
+      }, style)
+      await page.goto(`${origin}/docs`)
+      expect(await page.locator('html').getAttribute('data-zx-style')).toBe(style)
+
+      const radius = (element: Element) => getComputedStyle(element).borderRadius
+      const containerRadius = await page
+        .locator('html')
+        .evaluate((html) => getComputedStyle(html).getPropertyValue('--zx-radius-md').trim())
+      const row = page.locator('.doc-list a')
+      await row.hover()
+      expect(await row.evaluate(radius)).toBe(containerRadius)
+      await row.click()
+      await page.locator('.doc-toc-mobile summary').click()
+      expect(await page.locator('.doc-toc-mobile').evaluate(radius)).toBe(containerRadius)
+      expect(await page.locator('.doc-prose pre').first().evaluate(radius)).toBe(containerRadius)
+    } finally {
+      await page.close()
+    }
+  })
+}
+
 test('HTML preloads the hydration dependencies without eagerly loading other routes', async () => {
   const response = await fetch(`${origin}/login`)
   const links = response.headers.get('link') ?? ''
